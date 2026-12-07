@@ -55,6 +55,7 @@ def create_app():
     shop.read_tilda_submission_identity = identity
     shop.save_tilda_email_message = orders.email
     shop.update_tilda_submission_im_number = orders.update
+    shop.update_tilda_submission = orders.edit
     shop.send_customer_email = Mock()
     shop.cdek_get_token = Mock(return_value="test-token")
     shop.find_cdek_order = Mock(return_value={"uuid": "test-uuid"})

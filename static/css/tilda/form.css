@@ -1074,3 +1074,58 @@ td {
     display: inline-block;
     margin-right: 6px;
 }
+
+.order-record-group {
+    min-width: 0;
+    margin: 0;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+}
+
+.order-record-group[hidden] {
+    display: none;
+}
+
+.order-record-products {
+    display: grid;
+    gap: 12px;
+    margin-bottom: 12px;
+}
+
+.order-record-product {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding: 12px;
+    border-radius: var(--radius);
+    background: var(--surface);
+}
+
+.order-record-product button {
+    grid-column: 1 / -1;
+    justify-self: start;
+}
+
+.order-record-totals {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 6px 12px;
+    margin: 0;
+}
+
+.order-record-totals dd {
+    margin: 0;
+    text-align: right;
+}
+
+.order-record-totals dt:last-of-type,
+.order-record-totals dd:last-of-type {
+    font-weight: 700;
+}
+
+[data-record-form] .email-modal-actions {
+    flex-wrap: wrap;
+}
+
+[data-record-status]:empty {
+    display: none;
+}

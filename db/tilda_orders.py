@@ -159,6 +159,47 @@ async def read_tilda_submissions(
     return await asyncio.to_thread(_read_tilda_submissions, database_name, site, limit)
 
 
+async def update_tilda_submission(
+    database_name: str,
+    site: str,
+    submission_id: str,
+    original: dict[str, Any],
+    record: dict[str, Any],
+) -> str:
+    def execute_update(conn):
+        with conn.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                f"""SELECT created_at, payload_type, payload, cookies, client, headers, im_number
+                    FROM {TILDA_SUBMISSIONS_TABLE} WHERE site = %s AND id = %s FOR UPDATE""",
+                (site, submission_id),
+            )
+            current = cursor.fetchone()
+        if current is None:
+            return "not_found"
+        keys = ("payload_type", "payload", "cookies", "client", "headers", "im_number")
+        if current["created_at"] != datetime.fromisoformat(original["created_at"]) or any(
+            current[key] != original[key] for key in keys
+        ):
+            return "record_changed"
+        conn.execute(
+            f"""UPDATE {TILDA_SUBMISSIONS_TABLE}
+                SET created_at = %(created_at)s, payload_type = %(payload_type)s,
+                    payload = %(payload)s, cookies = %(cookies)s, client = %(client)s,
+                    headers = %(headers)s, im_number = %(im_number)s, webhook_key = %(webhook_key)s
+                WHERE site = %(site)s AND id = %(id)s""",
+            {
+                **record,
+                **{key: Jsonb(record[key]) for key in ("payload", "cookies", "client", "headers")},
+                "webhook_key": _webhook_key(record["payload"]),
+                "site": site,
+                "id": submission_id,
+            },
+        )
+        return "updated"
+
+    return await asyncio.to_thread(_with_database_retry, database_name, execute_update)
+
+
 def _update_tilda_submission_im_number(
     database_name: str,
     site: str,

@@ -3,6 +3,7 @@
 Optional SQL checks use a private schema in TEST_TILDA_DATABASE_DSN.
 """
 
+import asyncio
 import copy
 import json
 import os
@@ -18,6 +19,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from psycopg.errors import UniqueViolation
 
 # Import the application with test credentials, without opening database pools.
 TEST_ENV = {
@@ -25,6 +27,7 @@ TEST_ENV = {
     "POSTGRESQL_USER": "test", "POSTGRESQL_PASSWORD": "test-only", "SMTP_PASSWORD": "",
     **{"POSTGRESQL_DATABASE" + suffix: "unused_test_database" for suffix in (
         "", "_APEX", "_REAL_BABY", "_AMA_LIVING", "_WAYFS", "_FERALRU", "_SHELWEAR",
+        "_SHAI", "_ANGEL_AGENT",
     )},
 }
 with patch.dict(os.environ, TEST_ENV):
@@ -234,6 +237,23 @@ class MemoryOrders:
         if not any(existing["id"] == message["id"] for existing in messages):
             messages.append(copy.deepcopy(message))
         return message
+
+    async def edit(self, target, site, submission_id, original, record):
+        row = self.rows.get(submission_id)
+        if row is None or row["site"] != site:
+            return "not_found"
+        if any(row.get(key, {}) != original[key] for key in original if key not in {"id", "site", "webhook_key"}):
+            return "record_changed"
+        old_key = site, storage._webhook_key(row["payload"])
+        new_key = site, storage._webhook_key(record["payload"])
+        if self.keys.get(new_key, submission_id) != submission_id:
+            raise UniqueViolation()
+        self.keys.pop(old_key, None)
+        self.keys[new_key] = submission_id
+        row.update(copy.deepcopy({key: record[key] for key in (
+            "payload", "payload_type", "created_at", "cookies", "client", "headers", "im_number",
+        )}))
+        return "updated"
 
     async def update(self, target, site, submission_id, external_id, im_number):
         for row in self.rows.values():
@@ -624,6 +644,34 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(datetime.fromisoformat(saved["created_at"]), datetime.fromisoformat(record["created_at"]))
         import asyncio
         self.assertEqual(asyncio.run(storage.read_tilda_submission_identity("test-db", "restored")), ("shelwear", "order:27956212"))
+
+    def test_sql_edit_preserves_history_checks_version_and_enforces_site_and_order_number(self):
+        self.save("one", tilda_order())
+        self.save("two", {**tilda_order(), "payment": {"orderid": "taken"}})
+        storage._save_tilda_email_message("test-db", {
+            "id": "mail", "submission_id": "one", "site": "shelwear",
+            "created_at": datetime.now(timezone.utc).isoformat(), "message_type": "custom_message",
+            "to_email": "buyer@example.test", "subject": "test", "body": "test",
+            "body_html": "test", "status": "sent",
+        })
+        rows = {row["id"]: row for row in storage._read_tilda_submissions("test-db", "shelwear", None)}
+        original = rows["one"]
+        record = {**original, "payload": {"Name": "Изменено", "payment": {"orderid": "new"}}}
+        record.pop("id")
+        record.pop("site")
+        record.pop("email_messages")
+        edit = storage.update_tilda_submission
+        self.assertEqual(asyncio.run(edit("test-db", "wrong-site", "one", original, record)), "not_found")
+        with self.assertRaises(UniqueViolation):
+            asyncio.run(edit("test-db", "shelwear", "one", original, {
+                **record, "payload": {"payment": {"orderid": "taken"}},
+            }))
+        self.assertEqual(asyncio.run(edit("test-db", "shelwear", "one", original, record)), "updated")
+        self.assertEqual(asyncio.run(edit("test-db", "shelwear", "one", original, record)), "record_changed")
+        self.assertEqual(self.save("duplicate", record["payload"]), ("one", False))
+        rows = {row["id"]: row for row in storage._read_tilda_submissions("test-db", "shelwear", None)}
+        self.assertEqual(rows["one"]["payload"], record["payload"])
+        self.assertEqual(rows["one"]["email_messages"][0]["id"], "mail")
 
     def test_local_queue_replays_into_real_postgresql_with_email_history(self):
         import asyncio

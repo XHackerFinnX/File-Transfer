@@ -316,7 +316,7 @@ class StartupTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             targets = {name: connections.DatabaseTarget(name, "unused_test_database") for name in (
-                "apex", "real_baby", "ama_living", "wayfs", "feralru", "shelwear",
+                "apex", "real_baby", "ama_living", "wayfs", "feralru", "shelwear", "shai", "angel_agent",
             )}
             stack.enter_context(patch.object(connections, "DATABASE_TARGETS", targets))
             stack.enter_context(patch.object(shop.config, "POSTGRESQL_HOST", "127.0.0.1:9"))

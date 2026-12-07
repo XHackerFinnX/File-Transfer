@@ -7,6 +7,7 @@ import re
 import sqlite3
 import time
 import uuid
+
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,7 +17,8 @@ from urllib.parse import parse_qs
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from psycopg.errors import UniqueViolation
 
 from config import config
 from db.connections import close_database_pools, open_database_pools, recover_database_pool
@@ -27,6 +29,7 @@ from db.tilda_orders import (
     read_tilda_submission_identity,
     save_tilda_email_message,
     save_tilda_submission,
+    update_tilda_submission,
     update_tilda_submission_im_number,
 )
 from services.tilda_cdek import (
@@ -168,6 +171,12 @@ class TildaSubmissionCreate(BaseModel):
             raise ValueError("created_at requires timezone")
         return parsed.isoformat()
     
+
+class TildaSubmissionEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    original: TildaSubmissionCreate
+    record: TildaSubmissionCreate
+
 
 def _project_config_maps() -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     """Build project -> secret/database/CDEK maps from TILDA_PROJECTS_JSON.
@@ -321,6 +330,8 @@ def _submission_summary(submission: dict[str, Any]) -> dict[str, Any]:
         "queue_error": submission.get("queue_error", ""),
         "external_backup": submission.get("external_backup", {"status": "disabled"}),
     }
+    if im_number != str(submission.get("im_number") or ""):
+        summary["stored_im_number"] = str(submission.get("im_number") or "")
     if order_payload is not payload:
         summary.update({
             "order_payload": order_payload,
@@ -1124,8 +1135,7 @@ async def tilda_form_page(name: str, request: Request):
     return templates.TemplateResponse(
         request=request,
         name="tilda/form.html",
-        context={"site_name": site_name, "assets_version": FORM_ASSETS_VERSION,
-                 "backup_url": _sheets_backup_client().url},
+        context={"site_name": site_name, "assets_version": FORM_ASSETS_VERSION},
         headers=PRIVATE_FORM_HEADERS,
     )
 
@@ -1152,22 +1162,26 @@ async def tilda_form_submissions(name: str, request: Request):
     )
 
 
+async def _read_submission_document(request: Request, model):
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 2 * MAX_BODY_BYTES:
+            raise HTTPException(413, "body_too_large", headers=PRIVATE_FORM_HEADERS)
+        body.extend(chunk)
+    raw = json.loads(body.decode("utf-8"))
+    json.dumps(raw, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    return model.model_validate(raw)
+
+
 @router.post("/tilda/{name}/form/submissions")
 async def tilda_create_submission(name: str, request: Request):
     site = _site_name_or_404(name)
     _form_secret_or_403(site, request)
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > 2 * MAX_BODY_BYTES:
-            return JSONResponse({"ok": False, "error": "body_too_large"}, status_code=413)
-        body.extend(chunk)
     try:
-        raw = json.loads(body.decode("utf-8"))
-        json.dumps(raw, allow_nan=False, ensure_ascii=False).encode("utf-8")
-        value = TildaSubmissionCreate.model_validate(raw)
+        value = await _read_submission_document(request, TildaSubmissionCreate)
         if not value.payload:
             raise ValueError()
-    except (ValueError, TypeError, RecursionError, ValidationError):
+    except (ValueError, TypeError, RecursionError):
         return JSONResponse({"ok": False, "error": "invalid_record"}, status_code=422, headers=PRIVATE_FORM_HEADERS)
     if value.site is not None and value.site != site:
         return JSONResponse({"ok": False, "error": "record_site_mismatch"}, status_code=422)
@@ -1201,6 +1215,35 @@ async def tilda_create_submission(name: str, request: Request):
     except (OSError, sqlite3.Error):
         return JSONResponse({"ok": False, "error": "local_storage_unavailable"}, status_code=503,
                             headers={"Retry-After": "60", **PRIVATE_FORM_HEADERS})
+
+
+@router.post("/tilda/{name}/form/submissions/{submission_id}/edit")
+async def tilda_edit_submission(name: str, submission_id: str, request: Request):
+    site = _site_name_or_404(name)
+    _form_secret_or_403(site, request)
+    try:
+        edit = await _read_submission_document(request, TildaSubmissionEdit)
+        for document in (edit.original, edit.record):
+            if document.id is not None or document.site is not None or document.webhook_key is not None:
+                raise ValueError()
+            if not document.payload or document.im_number is None:
+                raise ValueError()
+    except (ValueError, TypeError, RecursionError):
+        return JSONResponse({"ok": False, "error": "invalid_record"}, status_code=422, headers=PRIVATE_FORM_HEADERS)
+    try:
+        result = await update_tilda_submission(
+            _database_target_or_404(site), site, submission_id,
+            edit.original.model_dump(), edit.record.model_dump(),
+        )
+    except UniqueViolation:
+        return JSONResponse({"ok": False, "error": "order_conflict"}, status_code=409, headers=PRIVATE_FORM_HEADERS)
+    except DATABASE_ERRORS:
+        return JSONResponse({"ok": False, "error": "database_unavailable"}, status_code=503, headers=PRIVATE_FORM_HEADERS)
+    if result == "not_found":
+        return JSONResponse({"ok": False, "error": result}, status_code=404, headers=PRIVATE_FORM_HEADERS)
+    if result == "record_changed":
+        return JSONResponse({"ok": False, "error": result}, status_code=409, headers=PRIVATE_FORM_HEADERS)
+    return JSONResponse({"ok": True}, headers=PRIVATE_FORM_HEADERS)
 
 
 @router.post("/tilda/{name}/form/email/send")

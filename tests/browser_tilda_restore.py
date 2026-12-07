@@ -7,6 +7,72 @@ import json
 from playwright.async_api import async_playwright
 
 
+async def check_manual_order(page, origin):
+    api = origin + "/tilda/shelwear/form/submissions?secret=test-only"
+
+    async def manual_order():
+        response = await page.request.get(api)
+        return next(row for row in (await response.json())["submissions"]
+                    if row["payload"]["payment"]["orderid"] == "manual-001")
+
+    await page.get_by_role("button", name="Добавить запись", exact=True).click()
+    dialog = page.get_by_role("dialog")
+    await dialog.get_by_label("Номер заказа", exact=True).fill("manual-001")
+    await dialog.get_by_label("Название товара").fill("Свитшот")
+    await dialog.get_by_label("SKU").fill("shirt-XL")
+    await dialog.get_by_label("Цвет").fill("Синий")
+    await dialog.get_by_label("Размер").fill("XL")
+    await dialog.get_by_label("Количество").fill("2")
+    await dialog.get_by_label("Цена", exact=True).fill("125.35")
+    await dialog.get_by_role("button", name="Добавить товар").click()
+    second = dialog.locator(".order-record-product").nth(1)
+    await second.get_by_label("Название товара").fill("Носки")
+    await second.get_by_label("Цена", exact=True).fill("19.99")
+    await dialog.get_by_label("Имя", exact=True).fill("Новый покупатель")
+    await dialog.get_by_label("Телефон").fill("+79001112233")
+    await dialog.get_by_label("Почта").fill("buyer@example.test")
+    await dialog.get_by_label("Есть доставка").check()
+    await dialog.get_by_label("Название", exact=True).fill("Курьер")
+    await dialog.get_by_label("Стоимость доставки").fill("30.11")
+    await dialog.get_by_label("ФИО получателя").fill("Получатель")
+    await dialog.get_by_label("Адрес доставки").fill("Тестовый адрес")
+    await dialog.get_by_label("Комментарий к доставке").fill("Позвонить")
+    await dialog.get_by_label("Трек-номер").fill("TRACK01")
+    await dialog.get_by_label("ID доставки").fill("delivery-01")
+    assert "300,80" in await dialog.locator("[data-order-total]").inner_text()
+    await dialog.get_by_role("button", name="Добавить запись", exact=True).click()
+    await dialog.wait_for(state="detached")
+    saved = await manual_order()
+    assert saved["customer_name"] == "Новый покупатель"
+    assert saved["customer_email"] == "buyer@example.test"
+    assert saved["contact"] == "+79001112233"
+    assert saved["payload_type"] == "json"
+    payment = saved["payload"]["payment"]
+    assert payment["subtotal"] == "270.69" and payment["amount"] == "300.8"
+    assert payment["delivery_price"] == 30.11 and payment["delivery_track_number"] == "TRACK01"
+    assert payment["delivery_id"] == "delivery-01"
+    assert payment["products"][0] == {
+        "sku": "shirt-XL", "name": "Свитшот", "price": "125.35", "amount": 250.7, "quantity": 2,
+        "options": [{"option": "Цвет", "variant": "Синий"}, {"option": "Размер", "variant": "XL"}],
+    }
+    card = page.locator(".submission-card").filter(has_text="Новый покупатель")
+    await card.locator("summary.submission-header").click()
+    await card.get_by_role("button", name="Редактировать", exact=True).click()
+    assert await dialog.get_by_label("Трек-номер").input_value() == "TRACK01"
+    await dialog.get_by_label("Есть доставка").uncheck()
+    await dialog.get_by_label("Имя", exact=True).fill("Покупатель после правки")
+    await dialog.get_by_label("Номер ИМ").fill("shop-001")
+    await second.get_by_role("button", name="Удалить товар").click()
+    await dialog.get_by_role("button", name="Сохранить").click()
+    await dialog.wait_for(state="detached")
+    edited = await manual_order()
+    assert edited["id"] == saved["id"] and edited["created_at"] == saved["created_at"]
+    assert edited["customer_name"] == "Покупатель после правки" and edited["im_number"] == "shop-001"
+    payment = edited["payload"]["payment"]
+    assert payment["amount"] == "250.7" and len(payment["products"]) == 1
+    assert "delivery" not in payment and "delivery_track_number" not in payment
+
+
 async def check(origin, chromium):
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(executable_path=chromium, headless=True, args=["--no-sandbox"])
@@ -29,11 +95,12 @@ async def check(origin, chromium):
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 await page.goto(origin + "/tilda/shelwear/form?secret=test-only")
                 await page.get_by_text("Копия в Google Таблице", exact=True).wait_for()
-                assert await page.get_by_role("link", name="Резервная таблица").get_attribute("href") == "https://docs.google.com/spreadsheets/d/test_spreadsheet_id/edit"
+                assert await page.get_by_role("link", name="Резервная таблица").count() == 0
                 # Simulate losing the local/PG test storage, while retaining the external copy.
                 await context.request.post(origin + "/__test__/reset")
                 await page.reload()
                 await page.get_by_role("button", name="Добавить запись", exact=True).click()
+                await page.get_by_role("button", name="Импорт из JSON").click()
                 await page.locator("[data-record-import]").fill(json.dumps(copy, ensure_ascii=False))
                 await page.locator("[data-record-fill]").click()
                 assert await page.locator('[data-record-field="id"]').input_value() == copy["submission"]["id"]
@@ -45,15 +112,17 @@ async def check(origin, chromium):
                 effects = await (await context.request.get(origin + "/__test__/effects")).json()
                 assert effects["smtp_calls"] == 0 and effects["cdek_updates"] == 0
                 await page.get_by_role("button", name="Добавить запись", exact=True).click()
+                await page.get_by_role("button", name="Импорт из JSON").click()
                 await page.locator("[data-record-import]").fill("broken JSON")
                 await page.locator("[data-record-fill]").click()
                 assert "Не удалось заполнить" in await page.locator("[data-record-status]").inner_text()
                 await page.keyboard.press("Escape")
                 await page.locator("[data-record-form]").wait_for(state="detached")
+                await check_manual_order(page, origin)
                 assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 assert not errors, errors
                 await context.close()
-            print("Browser restore passed: Google backup badge/link, full JSON import, all fields, mobile scrolling, no duplicate SMTP/CDEK")
+            print("Browser restore, manual order creation and editing passed on desktop and mobile")
         finally:
             await browser.close()
 

@@ -364,6 +364,8 @@
             deliveryCity: stringifyValue(payment.delivery_city || ""),
             deliveryRegion: stringifyValue(payment.delivery_region || ""),
             deliveryZip: stringifyValue(payment.delivery_zip || ""),
+            deliveryTrackNumber: stringifyValue(payment.delivery_track_number || ""),
+            deliveryId: stringifyValue(payment.delivery_id || ""),
             deliveryComment: stringifyValue(payment.delivery_comment || ""),
         };
     }
@@ -587,6 +589,8 @@
                     deliveryCity: delivery.deliveryCity,
                     deliveryRegion: delivery.deliveryRegion,
                     deliveryZip: delivery.deliveryZip,
+                    deliveryTrackNumber: delivery.deliveryTrackNumber,
+                    deliveryId: delivery.deliveryId,
                     deliveryComment: delivery.deliveryComment,
                     isCdek: /сд[еэ]к|cdek/i.test(delivery.deliveryText),
                     orderSumTotal,
@@ -915,7 +919,10 @@
                 ${renderKeyValue("Город", first.deliveryCity)}
                 ${renderKeyValue("Регион", first.deliveryRegion)}
                 ${renderKeyValue("Индекс", first.deliveryZip)}
+                ${renderKeyValue("ФИО получателя", first.deliveryFio)}
                 ${renderKeyValue("Адрес", first.deliveryAddress)}
+                ${renderKeyValue("Трек-номер", first.deliveryTrackNumber)}
+                ${renderKeyValue("ID доставки", first.deliveryId)}
                 ${renderKeyValue("Комментарий", first.deliveryComment)}
             </div>
         </section>`;
@@ -996,7 +1003,285 @@
         </details>`;
     }
 
-    function openRecordModal() {
+    const contactFields = [
+        ["Name", "Имя"], ["Phone", "Телефон", "tel"], ["Email", "Почта", "email"],
+    ];
+    const productFields = [
+        ["sku", "SKU"], ["name", "Название товара", "text", "required"],
+        ["color", "Цвет"], ["size", "Размер"],
+        ["quantity", "Количество", "number", 'required min="1" step="1"'],
+        ["price", "Цена", "number", 'required min="0" step="0.01"'],
+    ];
+    const deliveryFields = [
+        ["delivery", "Название", "text", "required"],
+        ["delivery_price", "Стоимость доставки", "number", 'required min="0" step="0.01"'],
+        ["delivery_fio", "ФИО получателя"], ["delivery_address", "Адрес доставки"],
+        ["delivery_comment", "Комментарий к доставке", "textarea"],
+        ["delivery_track_number", "Трек-номер (необязательно)"],
+        ["delivery_id", "ID доставки (необязательно)"],
+    ];
+
+    function renderOrderFields(fields, values) {
+        return fields.map(([key, label, type = "text", attrs = ""]) => {
+            const value = escapeHtml(values[key] ?? "");
+            return `<label>${label}${type === "textarea"
+                ? `<textarea name="${key}" rows="2">${value}</textarea>`
+                : `<input name="${key}" type="${type}" value="${value}" ${attrs}>`}</label>`;
+        }).join("");
+    }
+
+    function readOrderFields(container, fields) {
+        return Object.fromEntries(fields.map(([key]) => [key, container.querySelector(`[name="${key}"]`).value.trim()]));
+    }
+
+    function editableRecord(submission) {
+        return {
+            created_at: submission.created_at,
+            payload_type: submission.payload_type,
+            payload: submission.payload,
+            cookies: submission.cookies,
+            client: submission.client,
+            headers: submission.headers,
+            im_number: submission.stored_im_number ?? submission.im_number,
+        };
+    }
+
+    async function saveRecord(record, submission, manual = false) {
+        const params = new URLSearchParams();
+        if (secret) params.set("secret", secret);
+        const suffix = submission ? `/${encodeURIComponent(submission.id)}/edit` : "";
+        const body = submission ? {original: editableRecord(submission), record} : record;
+        const response = await fetch(`/tilda/${encodeURIComponent(siteName)}/form/submissions${suffix}?${params}`, {
+            method: "POST",
+            headers: {"Content-Type": "application/json", Accept: "application/json"},
+            body: JSON.stringify(body),
+        });
+        const data = await response.json();
+        if (data.queued && !data.ok) {
+            throw new Error("Запись сохранена локально. Подтверждение резервной копии ещё ожидается.");
+        }
+        if (manual && data.duplicate) throw new Error("Заказ с таким номером уже существует.");
+        if (!response.ok || !data.ok) throw new Error({
+            record_id_conflict: "Этот ID уже занят другой записью.",
+            order_conflict: "Заказ с таким номером уже существует.",
+            record_site_mismatch: "Запись относится к другому магазину.",
+            record_webhook_key_mismatch: "Ключ заказа не соответствует JSON. Очистите поле webhook_key.",
+            invalid_record: "Проверьте JSON, дату с часовым поясом и обязательные поля.",
+            database_unavailable: "База заявок недоступна. Попробуйте позже.",
+            record_changed: "Заявка уже изменилась. Обновите список и откройте её снова.",
+            not_found: "Заявка не найдена.",
+        }[data.error] || data.detail || data.error || `HTTP ${response.status}`);
+    }
+
+    function bindRecordDialog(modal, trigger, submit) {
+        document.body.append(modal);
+        const button = modal.querySelector("[data-record-save]");
+        const message = modal.querySelector("[data-record-status]");
+        const close = () => { modal.remove(); trigger?.focus(); };
+        modal.addEventListener("keydown", (event) => {
+            if (event.key === "Escape") { event.preventDefault(); if (!button.disabled) close(); }
+            if (event.key === "Tab") {
+                const focusable = [...modal.querySelectorAll("button, input, textarea, select")]
+                    .filter((control) => !control.matches(":disabled") && control.getClientRects().length);
+                const first = focusable[0], last = focusable.at(-1);
+                if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+                if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+            }
+        });
+        modal.addEventListener("click", (event) => {
+            if (!button.disabled && (event.target.closest("[data-record-close]") || event.target === modal)) close();
+        });
+        modal.querySelector("[data-record-form]").addEventListener("submit", async (event) => {
+            event.preventDefault();
+            if (button.disabled) return;
+            const label = button.textContent;
+            button.disabled = true;
+            button.textContent = "Сохраняем…";
+            message.textContent = "";
+            try {
+                await submit();
+                close();
+                await loadSubmissions();
+            } catch (error) {
+                message.textContent = error.message;
+            } finally {
+                button.disabled = false;
+                button.textContent = label;
+            }
+        });
+        return close;
+    }
+
+    function openOrderModal(trigger, submission) {
+        const payload = submission?.payload || {};
+        const payment = payload.payment || {};
+        // Other source formats stay editable in their original representation.
+        if (submission && (!Array.isArray(payment.products) || !payment.products.length
+            || payment.products.some((product) => !product?.name || product.price == null)
+            || !Object.hasOwn(payment, "orderid"))) return openRecordModal(trigger, submission);
+
+        const modal = document.createElement("div");
+        modal.className = "email-modal-backdrop";
+        const title = submission ? "Редактировать заявку" : "Добавить запись";
+        modal.innerHTML = `<div class="email-modal" role="dialog" aria-modal="true" aria-labelledby="record-modal-title">
+            <button class="email-modal-close" type="button" data-record-close aria-label="Закрыть">×</button>
+            <div class="email-modal-hero"><h2 id="record-modal-title">${title}</h2></div>
+            <form class="email-modal-content" data-record-form>
+                <div class="custom-email-fields">${renderOrderFields([["orderid", "Номер заказа", "text", "required"]], payment)}</div>
+                ${submission ? `<div class="custom-email-fields">${renderOrderFields(
+                    [["im_number", "Номер ИМ"]], editableRecord(submission),
+                )}</div>` : ""}
+                <fieldset class="order-record-group"><legend>Товары</legend>
+                    <div class="order-record-products" data-order-products></div>
+                    <button class="ghost-button" type="button" data-add-product>Добавить товар</button>
+                </fieldset>
+                <fieldset class="order-record-group custom-email-fields"><legend>Контакты</legend>
+                    ${renderOrderFields(contactFields, payload)}
+                </fieldset>
+                <label><input type="checkbox" data-has-delivery> Есть доставка</label>
+                <fieldset class="order-record-group custom-email-fields" data-delivery-fields><legend>Доставка</legend>
+                    ${renderOrderFields(deliveryFields, {delivery_price: 0, ...payment})}
+                </fieldset>
+                <dl class="order-record-totals">
+                    <dt>Стоимость товаров</dt><dd data-order-subtotal></dd>
+                    <dt>Доставка</dt><dd data-order-delivery></dd>
+                    <dt>Итого</dt><dd data-order-total></dd>
+                </dl>
+                <p data-record-status role="status" aria-live="polite"></p>
+                <div class="email-modal-actions">
+                    <button class="ghost-button" type="button" data-order-json>${submission ? "Редактировать JSON" : "Импорт из JSON"}</button>
+                    <button class="ghost-button" type="button" data-record-close>Отмена</button>
+                    <button class="action-button" type="submit" data-record-save>${submission ? "Сохранить" : title}</button>
+                </div>
+            </form></div>`;
+
+        const products = modal.querySelector("[data-order-products]");
+        const delivery = modal.querySelector("[data-delivery-fields]");
+        const hasDelivery = modal.querySelector("[data-has-delivery]");
+        const hadDelivery = Boolean(parseMoney(payment.delivery_price) ||
+            deliveryFields.some(([key]) => key !== "delivery_price" && payment[key]));
+        hasDelivery.checked = hadDelivery;
+        const originals = new WeakMap();
+        const optionNames = {color: ["Цвет", "color", "Color"], size: ["Размер", "size", "Size"]};
+
+        function addProduct(product) {
+            const row = document.createElement("div");
+            row.className = "order-record-product custom-email-fields";
+            row.innerHTML = `${renderOrderFields(productFields, {
+                quantity: 1, ...product,
+                color: optionValue(product, optionNames.color),
+                size: optionValue(product, optionNames.size),
+            })}<button class="ghost-button" type="button" data-remove-product>Удалить товар</button>`;
+            originals.set(row, product);
+            products.append(row);
+            return row;
+        }
+
+        function moneyCents(value) {
+            return Math.round(parseMoney(value) * 100);
+        }
+
+        function productData(row) {
+            const {color, size, quantity, price, ...fields} = readOrderFields(row, productFields);
+            const original = originals.get(row);
+            const product = {...original, ...fields};
+            if (Number(quantity) !== Number(original.quantity ?? 1) || moneyCents(price) !== moneyCents(original.price)
+                || original.amount == null || original.price == null) {
+                product.quantity = Number(quantity);
+                product.price = String(moneyCents(price) / 100);
+                product.amount = moneyCents(price) * product.quantity / 100;
+                if (Object.hasOwn(product, "line_total")) product.line_total = product.amount;
+            }
+            for (const [key, value] of Object.entries({color, size})) {
+                const names = optionNames[key];
+                if (value === String(optionValue(original, names))) continue;
+                for (const alias of names) delete product[alias];
+                const options = Array.isArray(product.options) ? product.options : [];
+                product.options = options.filter((option) =>
+                    !names.some((name) => name.toLowerCase() === String(option?.option || option?.name).toLowerCase()));
+                if (value) product.options.push({option: names[0], variant: value});
+            }
+            if (!submission) product.options ??= [];
+            return product;
+        }
+
+        function totals() {
+            const rows = [...products.children];
+            const amountsChanged = rows.length !== payment.products?.length || rows.some((row, index) => {
+                const original = payment.products?.[index];
+                const fields = readOrderFields(row, productFields);
+                return originals.get(row) !== original || Number(fields.quantity) !== Number(original?.quantity ?? 1)
+                    || moneyCents(fields.price) !== moneyCents(original?.price);
+            });
+            const subtotal = !amountsChanged && payment.subtotal != null ? moneyCents(payment.subtotal)
+                : rows.reduce((sum, row) => sum + moneyCents(productData(row).amount), 0);
+            const shipping = hasDelivery.checked ? moneyCents(delivery.querySelector('[name="delivery_price"]').value) : 0;
+            const total = !amountsChanged && shipping === moneyCents(payment.delivery_price) && payment.amount != null
+                ? moneyCents(payment.amount) : subtotal + shipping;
+            return {subtotal, shipping, total, amountsChanged};
+        }
+
+        function refreshTotals() {
+            delivery.hidden = !hasDelivery.checked;
+            delivery.disabled = !hasDelivery.checked;
+            const {subtotal, shipping, total} = totals();
+            modal.querySelector("[data-order-subtotal]").textContent = fmtMoney(subtotal / 100);
+            modal.querySelector("[data-order-delivery]").textContent = fmtMoney(shipping / 100);
+            modal.querySelector("[data-order-total]").textContent = fmtMoney(total / 100);
+            for (const button of products.querySelectorAll("[data-remove-product]")) button.disabled = products.children.length === 1;
+        }
+
+        (payment.products || [{}]).forEach(addProduct);
+        const close = bindRecordDialog(modal, trigger, () => {
+            const orderid = modal.querySelector('[name="orderid"]').value.trim();
+            const lines = [...products.children].map(productData);
+            const {subtotal, shipping, total, amountsChanged} = totals();
+            if (!orderid || lines.some((product) => !product.name)) throw new Error("Укажите номер заказа и названия товаров.");
+            if (![subtotal, shipping, total].every(Number.isSafeInteger)) throw new Error("Проверьте суммы заказа.");
+            const nextPayment = {...payment, orderid, products: lines};
+            if (amountsChanged || payment.subtotal == null) nextPayment.subtotal = String(subtotal / 100);
+            if (amountsChanged || shipping !== moneyCents(payment.delivery_price) || payment.amount == null) {
+                nextPayment.amount = String(total / 100);
+            }
+            if (hasDelivery.checked) {
+                const fields = readOrderFields(delivery, deliveryFields);
+                if (!fields.delivery) throw new Error("Укажите название доставки.");
+                for (const [key, value] of Object.entries(fields)) {
+                    if (key === "delivery_price") nextPayment[key] = shipping / 100;
+                    else if (value || Object.hasOwn(payment, key)) nextPayment[key] = value;
+                }
+            } else {
+                for (const key of Object.keys(nextPayment)) {
+                    if (key === "delivery" || key.startsWith("delivery_")) delete nextPayment[key];
+                }
+            }
+            const record = submission ? editableRecord(submission) : {payload_type: "json"};
+            if (submission) record.im_number = modal.querySelector('[name="im_number"]').value.trim();
+            record.payload = {...payload, ...readOrderFields(modal, contactFields), payment: nextPayment};
+            return saveRecord(record, submission, true);
+        });
+        modal.addEventListener("input", refreshTotals);
+        modal.addEventListener("click", (event) => {
+            if (event.target.closest("[data-add-product]")) {
+                addProduct({}).querySelector("input").focus();
+                refreshTotals();
+            }
+            const remove = event.target.closest("[data-remove-product]");
+            if (remove && products.children.length > 1) {
+                remove.closest(".order-record-product").remove();
+                modal.querySelector("[data-add-product]").focus();
+                refreshTotals();
+            }
+            if (event.target.closest("[data-order-json]") && !modal.querySelector("[data-record-save]").disabled) {
+                close();
+                openRecordModal(trigger, submission);
+            }
+        });
+        refreshTotals();
+        modal.querySelector('[name="orderid"]').focus();
+    }
+
+    function openRecordModal(trigger, submission) {
         const modal = document.createElement("div");
         modal.className = "email-modal-backdrop";
         const fields = [
@@ -1010,15 +1295,15 @@
             ["cookies", "Cookies (JSON)", "json"],
             ["client", "Данные клиента соединения (client, JSON)", "json"],
             ["headers", "Заголовки (headers, JSON)", "json"],
-        ];
+        ].filter(([key]) => !submission || !["id", "site", "webhook_key"].includes(key));
+        const title = submission ? "Редактировать JSON заявки" : "Импорт из JSON";
         modal.innerHTML = `<div class="email-modal" role="dialog" aria-modal="true" aria-labelledby="record-modal-title">
             <button class="email-modal-close" type="button" data-record-close aria-label="Закрыть">×</button>
-            <div class="email-modal-hero"><h2 id="record-modal-title">Добавить запись</h2>
-                <p>Восстановление заказа в магазине ${escapeHtml(siteName)}. Письмо клиенту можно отправить отдельно из карточки.</p></div>
+            <div class="email-modal-hero"><h2 id="record-modal-title">${title}</h2></div>
             <form class="email-modal-content" data-record-form>
                 <div class="custom-email-fields record-fields">
-                    <label>Полная запись из Google Таблицы или исходный JSON заказа<textarea data-record-import rows="5" placeholder="Вставьте submission_json или JSON заказа"></textarea></label>
-                    <button class="ghost-button" type="button" data-record-fill>Заполнить поля из JSON</button>
+                    ${submission ? "" : `<label>Полная запись из Google Таблицы или исходный JSON заказа<textarea data-record-import rows="5" placeholder="Вставьте submission_json или JSON заказа"></textarea></label>
+                    <button class="ghost-button" type="button" data-record-fill>Заполнить поля из JSON</button>`}
                     ${fields.map(([key, label, kind]) => `<label>${label}${kind === "json"
                         ? `<textarea data-record-field="${key}" rows="${key === "payload" ? 8 : 3}" spellcheck="false">{}</textarea>`
                         : kind === "select" ? `<select data-record-field="${key}"><option>json</option><option>form</option><option>multipart</option><option>raw</option></select>`
@@ -1026,25 +1311,16 @@
                 </div>
                 <p data-record-status role="status" aria-live="polite"></p>
                 <div class="email-modal-actions"><button class="ghost-button" type="button" data-record-close>Отмена</button>
-                    <button class="action-button" type="submit" data-record-save>Добавить запись</button></div>
+                    <button class="action-button" type="submit" data-record-save>${submission ? "Сохранить" : "Добавить запись"}</button></div>
             </form></div>`;
-        document.body.append(modal);
         const field = (key) => modal.querySelector(`[data-record-field="${key}"]`);
         const message = modal.querySelector("[data-record-status]");
-        field("site").value = siteName;
-        field("created_at").value = new Date().toISOString();
-        const close = () => { modal.remove(); addSubmission?.focus(); };
-        modal.addEventListener("keydown", (event) => {
-            if (event.key === "Escape") { event.preventDefault(); close(); }
-            if (event.key === "Tab") {
-                const focusable = [...modal.querySelectorAll("button:not(:disabled), input, textarea, select")];
-                const first = focusable[0], last = focusable.at(-1);
-                if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-                if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
-            }
-        });
+        const values = submission ? editableRecord(submission) : {site: siteName, created_at: new Date().toISOString()};
+        for (const [key, , kind] of fields) {
+            if (values[key] !== undefined) field(key).value = kind === "json"
+                ? JSON.stringify(values[key], null, 2) : String(values[key]);
+        }
         modal.addEventListener("click", (event) => {
-            if (event.target.closest("[data-record-close]") || event.target === modal) { close(); return; }
             if (event.target.closest("[data-record-fill]")) {
                 try {
                     const imported = JSON.parse(modal.querySelector("[data-record-import]").value);
@@ -1061,40 +1337,18 @@
                 } catch (error) { message.textContent = `Не удалось заполнить поля: ${error.message}`; }
             }
         });
-        modal.querySelector("[data-record-form]").addEventListener("submit", async (event) => {
-            event.preventDefault();
-            const button = modal.querySelector("[data-record-save]");
-            if (button.disabled) return;
-            try {
-                const record = {};
-                for (const [key, , kind] of fields) {
-                    const text = field(key).value.trim();
-                    if (kind === "json") {
-                        record[key] = JSON.parse(text || "{}");
-                        if (!record[key] || typeof record[key] !== "object" || Array.isArray(record[key])) throw new Error(`${key}: нужен JSON-объект.`);
-                    } else if (text) record[key] = text;
-                }
-                button.disabled = true;
-                button.textContent = "Сохраняем…";
-                const params = new URLSearchParams();
-                if (secret) params.set("secret", secret);
-                const response = await fetch(`/tilda/${encodeURIComponent(siteName)}/form/submissions?${params}`, {
-                    method: "POST", headers: {"Content-Type": "application/json", Accept: "application/json"}, body: JSON.stringify(record),
-                });
-                const data = await response.json();
-                if (data.queued && !data.ok) {
-                    message.textContent = "Запись сохранена локально, подтверждение резервной копии ещё ожидается. Сохраните исходный JSON до восстановления БД.";
-                    return;
-                }
-                if (!response.ok || !data.ok) throw new Error({record_id_conflict: "Этот ID уже занят другой записью.",
-                    record_site_mismatch: "Запись относится к другому магазину.", record_webhook_key_mismatch: "Ключ заказа не соответствует JSON. Очистите поле webhook_key.",
-                    invalid_record: "Проверьте JSON, дату с часовым поясом и обязательные поля."}[data.error] || data.error || `HTTP ${response.status}`);
-                close();
-                await loadSubmissions();
-            } catch (error) { message.textContent = `Не удалось добавить запись: ${error.message}`; }
-            finally { button.disabled = false; button.textContent = "Добавить запись"; }
+        bindRecordDialog(modal, trigger, () => {
+            const record = {};
+            for (const [key, , kind] of fields) {
+                const value = field(key).value.trim();
+                if (kind === "json") {
+                    record[key] = JSON.parse(value || "{}");
+                    if (asObject(record[key]) !== record[key]) throw new Error(`${key}: нужен JSON-объект.`);
+                } else if (value || (submission && key === "im_number")) record[key] = value;
+            }
+            return saveRecord(record, submission);
         });
-        modal.querySelector("[data-record-import]").focus();
+        modal.querySelector(submission ? '[data-record-field="payload"]' : "[data-record-import]").focus();
     }
 
     function openEmailModal(button) {
@@ -1312,8 +1566,9 @@
                     </summary>
                     <div class="submission-body pretty-body">
                         ${
-                            email || imNumber
+                            !queued
                                 ? `<div class="submission-actions submission-body-actions">
+                                <button class="action-button" type="button" data-edit-submission data-submission-id="${escapeHtml(submission.id)}">Редактировать</button>
                                 ${email && !queued ? `<button class="action-button" type="button" data-email-modal data-submission-id="${escapeHtml(submission.id)}">Написать на почту</button>` : ""}
                                 ${canChangeImNumber ? `<button class="action-button" type="button" data-change-im-number data-current-im-number="${escapeHtml(imNumber)}" data-default-im-number="${escapeHtml(imNumber)}" data-order-id="${escapeHtml(first.externalOrderId)}" data-submission-id="${escapeHtml(submission.id)}">Изменить Номер ИМ</button>` : ""}
                             </div>`
@@ -1635,12 +1890,17 @@
         });
     });
     refresh?.addEventListener("click", loadSubmissions);
-    addSubmission?.addEventListener("click", openRecordModal);
+    addSubmission?.addEventListener("click", () => openOrderModal(addSubmission));
     list?.addEventListener("click", (event) => {
         const actionButton = event.target.closest(".action-button");
         if (!actionButton) return;
         event.stopPropagation();
         event.preventDefault();
+        if (actionButton.matches("[data-edit-submission]")) {
+            const submission = submissions.find((item) => item.id === actionButton.dataset.submissionId);
+            if (submission) openOrderModal(actionButton, submission);
+            return;
+        }
         if (actionButton.matches("[data-email-modal]")) {
             openEmailModal(actionButton);
             return;
