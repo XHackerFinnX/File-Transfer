@@ -37,6 +37,11 @@ CDEK_TARIFF_CODE = 136
 CDEK_COURIER_TARIFF_CODE = 137
 DEFAULT_ITEM_WEIGHT_GRAMS = 700
 CDEK_ORDER_NUMBER_PREFIX = ""
+CDEK_ORDER_NOT_FOUND_CODES = {
+    "v2_entity_not_found",
+    "v2_entity_not_found_im_number",
+    "v2_order_not_found",
+}
 
 SMTP_HOST = "smtp.yandex.com"
 SMTP_PORT = 587
@@ -156,6 +161,43 @@ def cdek_order_number(order_id: str | int, prefix: str | None = None) -> str:
 
 class CdekOrderRejected(ValueError):
     """CDEK definitively rejected a registration request."""
+
+
+def _cdek_response_document(response: requests.Response) -> dict[str, Any]:
+    try:
+        value = response.json()
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _cdek_error_codes(document: dict[str, Any]) -> list[str]:
+    request_results = document.get("requests")
+    sections = [document, *request_results] if isinstance(request_results, list) else [document]
+    codes = []
+    for section in sections:
+        errors = section.get("errors") if isinstance(section, dict) else None
+        if isinstance(errors, list):
+            codes.extend(str(error.get("code") or "") if isinstance(error, dict) else "" for error in errors)
+    if "error" in document:
+        codes.append(str(document["error"]))
+    return codes
+
+
+def _cdek_http_error(response: requests.Response) -> str:
+    codes = dict.fromkeys(
+        code for code in _cdek_error_codes(_cdek_response_document(response))
+        if re.fullmatch(r"[a-zA-Z0-9._-]{1,100}", code)
+    )
+    return " · ".join((f"HTTP {response.status_code}", *codes))
+
+
+def cdek_error_detail(exc: Exception) -> str:
+    """Keep provider status and error codes without logging URLs or messages."""
+    if isinstance(exc, CdekOrderRejected):
+        return str(exc)
+    response = getattr(exc, "response", None)
+    return _cdek_http_error(response) if response is not None else type(exc).__name__
 
 
 def _recipient_details(payload: dict[str, Any], payment: dict[str, Any]) -> tuple[str, str, str]:
@@ -281,11 +323,7 @@ def create_cdek_order(payload: dict[str, Any], token: str) -> str:
         timeout=30,
     )
     if response.status_code in {400, 401, 403, 422}:
-        try:
-            error = cdek_creation_error(response.json())
-        except ValueError:
-            error = None
-        raise CdekOrderRejected(error or f"HTTP {response.status_code}")
+        raise CdekOrderRejected(_cdek_http_error(response))
     response.raise_for_status()
     document = response.json()
     if error := cdek_creation_error(document):
@@ -342,15 +380,16 @@ def find_cdek_order(
         headers={"Authorization": f"Bearer {token}"},
         timeout=20,
     )
-    response.raise_for_status()
-    document = response.json()
-    if entity := document.get("entity"):
+    document = _cdek_response_document(response)
+    entity = document.get("entity")
+    if response.ok and isinstance(entity, dict) and entity.get("uuid"):
         return entity
-    errors = [error.get("code", "") for request in document.get("requests") or []
-              for error in request.get("errors") or []]
-    if errors and not all(code.startswith("v2_order_not_found") for code in errors):
-        raise RuntimeError("CDEK order lookup failed")
-    return {}
+    codes = set(_cdek_error_codes(document))
+    # CDEK returns HTTP 400 for an unknown IM number, with a specific error code.
+    if response.status_code in {200, 400, 404} and codes and codes <= CDEK_ORDER_NOT_FOUND_CODES:
+        return {}
+    response.raise_for_status()
+    raise requests.HTTPError("CDEK order lookup returned no order", response=response)
 
 
 def _as_print_order(identifier: str | int) -> dict[str, Any]:

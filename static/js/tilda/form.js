@@ -902,7 +902,7 @@
         </section>`;
     }
 
-    function renderPaymentSection(rows) {
+    function renderPaymentSection(rows, cdekOrder) {
         const first = rows[0] || {};
         const subtotal = rows.reduce((sum, row) => sum + row.itemsSum, 0);
         return `<section class="pretty-section">
@@ -921,6 +921,7 @@
                 ${renderKeyValue("Индекс", first.deliveryZip)}
                 ${renderKeyValue("ФИО получателя", first.deliveryFio)}
                 ${renderKeyValue("Адрес", first.deliveryAddress)}
+                ${renderKeyValue("Статус СДЭК", cdekStatusText(cdekOrder))}
                 ${renderKeyValue("Трек-номер", first.deliveryTrackNumber)}
                 ${renderKeyValue("ID доставки", first.deliveryId)}
                 ${renderKeyValue("Комментарий", first.deliveryComment)}
@@ -1052,7 +1053,7 @@
             case "pending": return "СДЭК обрабатывает заказ";
             case "registered": {
                 const text = order.tracking_number
-                    ? `СДЭК · ${order.tracking_number}`
+                    ? "Накладная СДЭК зарегистрирована"
                     : "Заказ в СДЭК зарегистрирован · трек-номер ожидается";
                 return ["failed", "unknown"].includes(order.email_status) ? `${text} · проверьте отправку письма` : text;
             }
@@ -1623,7 +1624,6 @@
         const queued = submission.storage_status === "queued";
         const orderId = first.orderId || "";
         const imNumber = first.imNumber || orderId;
-        const cdekStatus = cdekStatusText(submission.cdek_order);
         const cdekUuid = submission.cdek_order?.status === "registered" ? submission.cdek_order.uuid : "";
         const canChangeImNumber = !queued && imNumber && (cdekUuid || submission.order_source !== "taplink" || first.isCdek);
         const isCustomImNumber = Boolean(
@@ -1641,7 +1641,6 @@
                                 <span class="badge warning">${escapeHtml(fmtInt(items))} шт</span>
                                 ${first.socialNetworkLabel ? `<span class="badge social-badge" data-social-icon="${escapeHtml(first.socialNetworkIcon)}">${escapeHtml(first.socialNetworkLabel)}</span>` : ""}
                                 ${renderEmailBadges(submission)}
-                                ${cdekStatus ? `<span class="badge ${submission.cdek_order.status !== "registered" ? "warning" : ""}">${escapeHtml(cdekStatus)}</span>` : ""}
                                 ${queued ? '<span class="badge warning">Сохранён локально · ожидает БД</span>' : ""}
                                 ${queued && submission.external_backup?.status === "saved" ? '<span class="badge">Копия в Google Таблице</span>' : ""}
                                 ${queued && ["pending", "processing"].includes(submission.external_backup?.status) ? '<span class="badge warning">Копия в Google ожидается</span>' : ""}
@@ -1663,7 +1662,7 @@
                                 : ""
                         }
                         ${renderCustomerSection(submission, rows)}
-                        ${renderPaymentSection(rows)}
+                        ${renderPaymentSection(rows, submission.cdek_order)}
                         <section class="pretty-section wide"><h3>Товары</h3>${renderProductsTable(rows)}</section>
                         ${renderExtraFields(submission.payload)}
                         ${renderEmailHistory(submission)}

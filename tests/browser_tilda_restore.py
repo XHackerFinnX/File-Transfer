@@ -100,9 +100,9 @@ async def check_cdek_registration(page, origin):
     await dialog.get_by_role("button", name="Добавить запись", exact=True).click()
     await dialog.wait_for(state="detached")
     card = page.locator(".submission-card").filter(has_text="Покупатель СДЭК")
-    assert "1234567890" in await card.locator("summary").first.inner_text()
-    assert "shop_browser-cdek" in await card.locator("summary").first.inner_text()
+    assert "shop_browser-cdek" in await card.locator(".submission-header .im-custom").inner_text()
     await card.locator("summary.submission-header").click()
+    assert await card.get_by_text("1234567890", exact=True).is_visible()
     await card.get_by_role("button", name="Редактировать", exact=True).click()
     assert await checkbox.count() == 0
     await page.keyboard.press("Escape")
@@ -133,10 +133,25 @@ async def check_cdek_registration(page, origin):
             assert not await checkbox.is_visible()
             await create.click()
         await dialog.wait_for(state="detached")
-        assert "1234567890" in await card.locator("summary").first.inner_text()
-        assert ("custom-edit" if changed else "shop_" + order_id) in await card.locator("summary").first.inner_text()
+        assert ("custom-edit" if changed else "shop_" + order_id) in await card.locator(".submission-header .im-custom").inner_text()
+        await card.locator("summary.submission-header").click()
+        assert await card.get_by_text("1234567890", exact=True).is_visible()
     effects = await (await page.request.get(origin + "/__test__/effects")).json()
     assert effects["cdek_creates"] == effects["smtp_calls"] == 3
+
+    await page.request.post(origin + "/__test__/cdek/invalid")
+    order["payload"]["Name"] = "Заказ с ошибкой СДЭК"
+    order["payload"]["payment"]["orderid"] = "error-cdek"
+    order.pop("im_number", None)
+    assert (await page.request.post(api, data={**order, "create_cdek": True})).ok
+    await page.reload()
+    card = page.locator(".submission-card").filter(has_text="Заказ с ошибкой СДЭК")
+    header = card.locator("summary.submission-header")
+    assert "Ошибка регистрации" not in await header.inner_text()
+    assert "Номер ИМ error-cdek" in await header.inner_text()
+    assert await header.locator(".im-custom").count() == 0
+    await header.click()
+    assert await card.get_by_text("Ошибка регистрации в СДЭК", exact=False).is_visible()
 
 
 async def check(origin, chromium):

@@ -12,11 +12,12 @@ from unittest.mock import Mock
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
-from tests.test_tilda_webhooks import MemoryOrders, shop, taplink_order
+from tests.test_tilda_webhooks import MemoryOrders, cdek_http_response, shop, taplink_order
 from services import tilda_cdek
 from services.tilda_outbox import TildaOutbox
 from services.tilda_sheets import SheetsBackupError
 from psycopg_pool import PoolTimeout
+from requests import HTTPError
 
 
 def create_app():
@@ -94,6 +95,7 @@ def create_app():
         shop.update_cdek_order_number.reset_mock()
         shop.create_cdek_order.reset_mock()
         shop.find_cdek_order.return_value = {"uuid": "test-uuid"}
+        shop.find_cdek_order.side_effect = None
         with outbox._connect() as conn:
             conn.execute("DELETE FROM webhook_outbox")
             conn.execute("DELETE FROM webhook_sheet_backups")
@@ -116,6 +118,12 @@ def create_app():
     @app.post("/__test__/cdek/missing")
     async def cdek_missing():
         shop.find_cdek_order.return_value = {}
+        return {"ok": True}
+
+    @app.post("/__test__/cdek/invalid")
+    async def cdek_invalid():
+        response = cdek_http_response(400, {"errors": [{"code": "v2_entity_forbidden"}]})
+        shop.find_cdek_order.side_effect = HTTPError(response=response)
         return {"ok": True}
 
     @app.post("/__test__/database/down")

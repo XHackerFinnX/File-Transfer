@@ -19,7 +19,6 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from psycopg.errors import UniqueViolation
-from requests import HTTPError
 
 from config import config
 from db.connections import close_database_pools, open_database_pools, recover_database_pool
@@ -41,6 +40,7 @@ from services.tilda_cdek import (
     build_cdek_order_payload,
     cdek_creation_error,
     cdek_credentials,
+    cdek_error_detail,
     cdek_get_token,
     create_cdek_order,
     find_cdek_order,
@@ -900,6 +900,7 @@ async def _auto_update_cdek_im_number(
 
 
 async def _check_cdek_registration(item: Delivery, action: dict[str, Any]) -> None:
+    action["stage"] = "Подготовка накладной"
     record = item.submission
     order_id = order_number(record["payload"])
     account = _cdek_account_or_404(record["site"])
@@ -911,19 +912,16 @@ async def _check_cdek_registration(item: Delivery, action: dict[str, Any]) -> No
     }:
         requested_number = f"{_cdek_im_number_prefix(account)}{order_id}"
     number = action.setdefault("number", requested_number)
+    action["stage"] = "Получение токена"
     token = await asyncio.to_thread(cdek_get_token, account)
 
     if not action.get("uuid"):
+        action["stage"] = "Поиск накладной по номеру ИМ"
         original_number = original.get("im_number")
         for candidate in dict.fromkeys((number, original_number, order_id, original_order_id)):
             if not candidate:
                 continue
-            try:
-                order = await asyncio.to_thread(find_cdek_order, candidate, token)
-            except HTTPError as exc:
-                if exc.response is None or exc.response.status_code != 404:
-                    raise
-                continue
+            order = await asyncio.to_thread(find_cdek_order, candidate, token)
             if order.get("uuid"):
                 action.update(uuid=order["uuid"], existing_number=str(order.get("number") or candidate))
                 if action["existing_number"] == number:
@@ -935,6 +933,7 @@ async def _check_cdek_registration(item: Delivery, action: dict[str, Any]) -> No
         if action.get("post_started"):
             # A timeout or restart may have happened after CDEK received the POST.
             return
+        action["stage"] = "Регистрация накладной"
         data = build_cdek_order_payload(record, account, number=number)
         action["post_started"] = True
         await item.checkpoint()
@@ -944,9 +943,11 @@ async def _check_cdek_registration(item: Delivery, action: dict[str, Any]) -> No
     if action.get("tracking_number"):
         return
     if action.get("existing_number", number) != number and not action.get("rename_requested"):
+        action["stage"] = "Изменение номера ИМ"
         await asyncio.to_thread(update_cdek_order_number, action["uuid"], number, token)
         action["rename_requested"] = True
         await item.checkpoint()
+    action["stage"] = "Проверка регистрации накладной"
     document = await asyncio.to_thread(get_cdek_order, action["uuid"], token)
     if error := cdek_creation_error(document):
         raise CdekOrderRejected(error)
@@ -970,16 +971,17 @@ async def _deliver_manual_cdek(item: Delivery, submission_id: str) -> dict[str, 
     try:
         if not error and not action.get("tracking_number"):
             await _check_cdek_registration(item, action)
-    except CdekOrderRejected as exc:
-        error = str(exc)
     except (sqlite3.Error, LeaseLost):
         raise
     except Exception as exc:
-        code = getattr(getattr(exc, "response", None), "status_code", None)
-        if not action.get("post_started") and not action.get("uuid"):
-            error = f"HTTP {code}" if code else type(exc).__name__
-        _log_webhook(logging.WARNING, site, item.id, "Ошибка регистрации или чтения заказа СДЭК",
-                     submission_id=submission_id, error=f"HTTP {code}" if code else type(exc).__name__)
+        stage = action["stage"]
+        detail = cdek_error_detail(exc)
+        if isinstance(exc, CdekOrderRejected) or not (action.get("post_started") or action.get("uuid")):
+            error = f"{stage} · {detail}"
+        _log_webhook(
+            logging.WARNING, site, item.id, f"СДЭК: {stage.lower()}",
+            order_id=order_number(item.submission["payload"]), submission_id=submission_id, error=detail,
+        )
     if error and not action.get("error"):
         action["error"] = error
         await item.checkpoint()

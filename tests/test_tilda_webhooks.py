@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock, patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from psycopg.errors import UniqueViolation
-from requests import Timeout
+from requests import Response, Timeout
 
 # Import the application with test credentials, without opening database pools.
 TEST_ENV = {
@@ -82,6 +82,23 @@ def tilda_order():
             }],
         },
     }
+
+
+def cdek_http_response(status, document):
+    response = Response()
+    response.status_code = status
+    response.url = "https://api.edu.cdek.ru/v2/orders"
+    response._content = json.dumps(document).encode("utf-8")
+    return response
+
+
+def cdek_order_not_found():
+    return cdek_http_response(400, {
+        "requests": [{"type": "GET", "state": "INVALID", "errors": [
+            {"code": "v2_entity_not_found_im_number"},
+        ]}],
+        "related_entities": [],
+    })
 
 
 class PayloadTests(unittest.TestCase):
@@ -334,7 +351,6 @@ class WebhookTests(unittest.TestCase):
         return response.json()["submissions"]
 
     def test_manual_cdek_creation_registers_order_saves_tracking_and_notifies_once(self):
-        self.find.return_value = {}
         raw = tilda_order()
         endpoint = "/tilda/apexf1/form/submissions?secret=test-only"
         invalid = copy.deepcopy(raw)
@@ -342,7 +358,11 @@ class WebhookTests(unittest.TestCase):
         self.assertEqual(self.client.post(endpoint, json={"payload": invalid, "create_cdek": True}).status_code, 422)
         self.create.assert_not_called()
         self.assertEqual(self.submissions("apexf1"), [])
-        response = self.client.post(endpoint, json={"payload": raw, "create_cdek": True})
+        with patch.object(shop, "find_cdek_order", tilda_cdek.find_cdek_order), \
+                patch.object(tilda_cdek.requests, "get", return_value=cdek_order_not_found()) as lookup:
+            response = self.client.post(endpoint, json={"payload": raw, "create_cdek": True})
+        self.assertEqual([call.kwargs["params"]["im_number"] for call in lookup.call_args_list],
+                         ["shop_1301626769", "1301626769"])
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["cdek_order"]["tracking_number"], "1234567890")
         request, token = self.create.call_args.args
@@ -379,6 +399,44 @@ class WebhookTests(unittest.TestCase):
         self.assertEqual(repeated.json()["error"], "cdek_already_linked")
         self.create.assert_called_once()
         self.smtp.assert_called_once()
+
+    def test_edit_after_missing_prefixed_number_links_existing_cdek_order(self):
+        create = "/tilda/apexf1/form/submissions?secret=test-only"
+        self.client.post(create, json={"payload": tilda_order()})
+        saved, = self.submissions("apexf1")
+        original = {key: saved[key] for key in ("created_at", "payload_type", "payload", "cookies", "client", "headers", "im_number")}
+        cdek_fallback = cdek_http_response(200, {
+            "entity": {"uuid": "existing-uuid", "number": "1301626769", "cdek_number": 1234567890},
+        })
+        self.get_cdek.return_value = {"entity": {
+            "uuid": "existing-uuid", "number": "shop_1301626769", "cdek_number": 1234567890,
+        }}
+        endpoint = f'/tilda/apexf1/form/submissions/{saved["id"]}/edit?secret=test-only'
+        with patch.object(shop, "find_cdek_order", tilda_cdek.find_cdek_order), \
+                patch.object(tilda_cdek.requests, "get", side_effect=[cdek_order_not_found(), cdek_fallback]):
+            response = self.client.post(endpoint, json={
+                "original": original, "record": original, "create_cdek": True,
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["cdek_order"]["status"], "registered")
+        self.create.assert_not_called()
+        self.rename.assert_called_once_with("existing-uuid", "shop_1301626769", "test-token")
+        edited, = self.submissions("apexf1")
+        self.assertEqual(edited["im_number"], "shop_1301626769")
+
+    def test_other_cdek_http_400_lookup_errors_do_not_create_a_shipment(self):
+        forbidden = cdek_http_response(400, {
+            "errors": [{"code": "v2_entity_forbidden", "message": "sensitive details"}],
+        })
+        with patch.object(shop, "find_cdek_order", tilda_cdek.find_cdek_order), \
+                patch.object(tilda_cdek.requests, "get", return_value=forbidden):
+            response = self.client.post("/tilda/apexf1/form/submissions?secret=test-only",
+                                        json={"payload": tilda_order(), "create_cdek": True})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["cdek_order"]["error"],
+                         "Поиск накладной по номеру ИМ · HTTP 400 · v2_entity_forbidden")
+        self.create.assert_not_called()
+        self.smtp.assert_not_called()
 
     def test_cdek_recovers_timed_out_create_by_number_and_waits_for_tracking(self):
         self.find.return_value = {}
