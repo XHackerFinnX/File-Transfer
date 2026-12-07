@@ -857,6 +857,25 @@ td {
     border-color: var(--accent);
 }
 
+.add-submission-button {
+    gap: 8px;
+    border-color: #93c5fd;
+    color: #0a2445;
+    background: #93c5fd;
+    font-weight: 700;
+}
+
+.add-submission-button:hover:not(:disabled) {
+    border-color: #bfdbfe;
+    color: #0a2445;
+    background: #bfdbfe;
+}
+
+.add-submission-button span {
+    font-size: 18px;
+    line-height: 1;
+}
+
 .action-button[aria-busy="true"] {
     cursor: wait;
     opacity: 0.65;
@@ -929,7 +948,7 @@ td {
 .email-modal-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 50;
+    z-index: 200;
     display: grid;
     place-items: center;
     padding: 20px;
@@ -1128,4 +1147,17 @@ td {
 
 [data-record-status]:empty {
     display: none;
+}
+
+.order-cdek-option {
+    align-items: center;
+    gap: 8px;
+}
+
+.order-cdek-option:not([hidden]) {
+    display: flex;
+}
+
+.order-cdek-option input {
+    accent-color: var(--accent);
 }

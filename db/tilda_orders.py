@@ -39,11 +39,11 @@ def _save_tilda_submission(
     query = f"""
         INSERT INTO {TILDA_SUBMISSIONS_TABLE} (
             id, site, created_at, payload_type, payload, cookies, client, headers,
-            im_number, webhook_key
+            im_number, webhook_key, cdek_order
         ) VALUES (
             %(id)s, %(site)s, %(created_at)s, %(payload_type)s,
             %(payload)s::jsonb, %(cookies)s::jsonb, %(client)s::jsonb, %(headers)s::jsonb,
-            %(im_number)s, %(webhook_key)s
+            %(im_number)s, %(webhook_key)s, %(cdek_order)s
         )
         ON CONFLICT (site, webhook_key) WHERE webhook_key <> '' DO NOTHING
         RETURNING id
@@ -56,6 +56,10 @@ def _save_tilda_submission(
         "headers": Jsonb(submission.get("headers", {})),
         "im_number": submission.get("im_number", order_number(submission.get("payload", {}))),
         "webhook_key": _webhook_key(submission.get("payload", {})),
+        "cdek_order": Jsonb(
+            {"status": "pending", "request_id": submission["id"]}
+            if submission.get("create_cdek") else {}
+        ),
     }
     
     def execute_insert(conn):
@@ -89,6 +93,18 @@ async def read_tilda_submission_identity(database_name: str, submission_id: str)
     return await asyncio.to_thread(lookup)
 
 
+async def has_pending_tilda_cdek_request(database_name: str, site: str, submission_id: str, request_id: str) -> bool:
+    def lookup(conn):
+        return conn.execute(
+            f"""SELECT 1 FROM {TILDA_SUBMISSIONS_TABLE}
+                WHERE site = %s AND id = %s AND cdek_order->>'request_id' = %s
+                  AND cdek_order->>'status' = 'pending'""",
+            (site, submission_id, request_id),
+        ).fetchone() is not None
+
+    return await asyncio.to_thread(_with_database_retry, database_name, lookup)
+
+
 def _read_tilda_submissions(
     database_name: str,
     site: str,
@@ -105,6 +121,7 @@ def _read_tilda_submissions(
             client,
             headers,
             im_number,
+            cdek_order,
             COALESCE(
                 (
                     SELECT jsonb_agg(
@@ -165,17 +182,28 @@ async def update_tilda_submission(
     submission_id: str,
     original: dict[str, Any],
     record: dict[str, Any],
+    *,
+    cdek_request_id: str | None = None,
 ) -> str:
     def execute_update(conn):
         with conn.cursor(row_factory=dict_row) as cursor:
             cursor.execute(
-                f"""SELECT created_at, payload_type, payload, cookies, client, headers, im_number
+                f"""SELECT created_at, payload_type, payload, cookies, client, headers, im_number, cdek_order
                     FROM {TILDA_SUBMISSIONS_TABLE} WHERE site = %s AND id = %s FOR UPDATE""",
                 (site, submission_id),
             )
             current = cursor.fetchone()
         if current is None:
             return "not_found"
+        cdek_order = current["cdek_order"]
+        if cdek_request_id and cdek_order.get("request_id") == cdek_request_id:
+            return "updated"
+        if cdek_order.get("status") == "pending":
+            return "cdek_in_progress"
+        if cdek_request_id:
+            if cdek_order and cdek_order.get("status") != "failed":
+                return "cdek_already_linked"
+            cdek_order = {"status": "pending", "request_id": cdek_request_id}
         keys = ("payload_type", "payload", "cookies", "client", "headers", "im_number")
         if current["created_at"] != datetime.fromisoformat(original["created_at"]) or any(
             current[key] != original[key] for key in keys
@@ -185,12 +213,14 @@ async def update_tilda_submission(
             f"""UPDATE {TILDA_SUBMISSIONS_TABLE}
                 SET created_at = %(created_at)s, payload_type = %(payload_type)s,
                     payload = %(payload)s, cookies = %(cookies)s, client = %(client)s,
-                    headers = %(headers)s, im_number = %(im_number)s, webhook_key = %(webhook_key)s
+                    headers = %(headers)s, im_number = %(im_number)s, webhook_key = %(webhook_key)s,
+                    cdek_order = %(cdek_order)s
                 WHERE site = %(site)s AND id = %(id)s""",
             {
                 **record,
                 **{key: Jsonb(record[key]) for key in ("payload", "cookies", "client", "headers")},
                 "webhook_key": _webhook_key(record["payload"]),
+                "cdek_order": Jsonb(cdek_order),
                 "site": site,
                 "id": submission_id,
             },
@@ -198,6 +228,54 @@ async def update_tilda_submission(
         return "updated"
 
     return await asyncio.to_thread(_with_database_retry, database_name, execute_update)
+
+
+async def save_tilda_cdek_order(
+    database_name: str,
+    site: str,
+    submission_id: str,
+    request_id: str,
+    cdek_order: dict[str, Any],
+    *,
+    im_number: str | None = None,
+) -> None:
+    def update(conn):
+        conn.execute(
+            f"""UPDATE {TILDA_SUBMISSIONS_TABLE}
+                SET cdek_order = %(cdek_order)s,
+                    im_number = COALESCE(%(im_number)s, im_number),
+                    payload = CASE WHEN jsonb_typeof(payload->'payment') = 'object'
+                      THEN jsonb_set(payload, '{{payment}}', (payload->'payment') || %(delivery)s)
+                      ELSE payload END
+                WHERE site = %(site)s AND id = %(id)s AND cdek_order->>'request_id' = %(request_id)s""",
+            {
+                "cdek_order": Jsonb({**cdek_order, "request_id": request_id}),
+                "im_number": im_number,
+                "delivery": Jsonb({
+                    key: cdek_order[field]
+                    for key, field in (("delivery_id", "uuid"), ("delivery_track_number", "tracking_number"))
+                    if cdek_order.get(field) and cdek_order["status"] == "registered"
+                }),
+                "site": site,
+                "id": submission_id,
+                "request_id": request_id,
+            },
+        )
+
+    await asyncio.to_thread(_with_database_retry, database_name, update)
+
+
+async def has_tilda_order_notification(database_name: str, site: str, submission_id: str) -> bool:
+    def lookup(conn):
+        return conn.execute(
+            f"""SELECT 1 FROM {TILDA_EMAIL_MESSAGES_TABLE}
+                WHERE site = %s AND submission_id = %s
+                  AND message_type = 'order_notification' AND status = 'sent'
+                LIMIT 1""",
+            (site, submission_id),
+        ).fetchone() is not None
+
+    return await asyncio.to_thread(_with_database_retry, database_name, lookup)
 
 
 def _update_tilda_submission_im_number(

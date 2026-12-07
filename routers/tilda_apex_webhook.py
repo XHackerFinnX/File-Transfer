@@ -19,25 +19,35 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from psycopg.errors import UniqueViolation
+from requests import HTTPError
 
 from config import config
 from db.connections import close_database_pools, open_database_pools, recover_database_pool
 from db.errors import DATABASE_ERRORS, database_error_code
 from db.schemas import create_tilda_submissions_schema
 from db.tilda_orders import (
+    has_pending_tilda_cdek_request,
+    has_tilda_order_notification,
     read_tilda_submissions,
     read_tilda_submission_identity,
+    save_tilda_cdek_order,
     save_tilda_email_message,
     save_tilda_submission,
     update_tilda_submission,
     update_tilda_submission_im_number,
 )
 from services.tilda_cdek import (
+    CdekOrderRejected,
+    build_cdek_order_payload,
+    cdek_creation_error,
     cdek_credentials,
     cdek_get_token,
+    create_cdek_order,
     find_cdek_order,
+    get_cdek_order,
     send_customer_email,
     update_cdek_order_number,
+    validate_cdek_delivery,
 )
 from services.tilda_payload import (
     can_auto_update_cdek,
@@ -50,7 +60,7 @@ from services.tilda_payload import (
     payment_payload as _payment_payload,
     webhook_key,
 )
-from services.tilda_outbox import Delivery, LeaseLost, TildaOutbox
+from services.tilda_outbox import Delivery, DeliveryDeferred, LeaseLost, TildaOutbox
 from services.tilda_sheets import GoogleSheetsBackup
 
 router = APIRouter()
@@ -59,6 +69,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATES_DIR = PROJECT_ROOT / "templates"
 MAX_BODY_BYTES = 2 * 1024 * 1024
 TILDA_SITE_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+CDEK_TRACKING_RETRY_SECONDS = 60
+CDEK_TRACKING_MAX_ATTEMPTS = 15
 
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 FORM_ASSETS_VERSION = hashlib.sha256(b"".join(
@@ -170,12 +182,16 @@ class TildaSubmissionCreate(BaseModel):
         if parsed.tzinfo is None or parsed.utcoffset() is None:
             raise ValueError("created_at requires timezone")
         return parsed.isoformat()
-    
+
+
+class TildaFormCreate(TildaSubmissionCreate):
+    create_cdek: bool = False
 
 class TildaSubmissionEdit(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     original: TildaSubmissionCreate
     record: TildaSubmissionCreate
+    create_cdek: bool = False
 
 
 def _project_config_maps() -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
@@ -332,6 +348,8 @@ def _submission_summary(submission: dict[str, Any]) -> dict[str, Any]:
     }
     if im_number != str(submission.get("im_number") or ""):
         summary["stored_im_number"] = str(submission.get("im_number") or "")
+    if cdek_order := submission.get("cdek_order"):
+        summary["cdek_order"] = {key: value for key, value in cdek_order.items() if key != "request_id"}
     if order_payload is not payload:
         summary.update({
             "order_payload": order_payload,
@@ -881,6 +899,138 @@ async def _auto_update_cdek_im_number(
     return new_im_number
 
 
+async def _check_cdek_registration(item: Delivery, action: dict[str, Any]) -> None:
+    record = item.submission
+    order_id = order_number(record["payload"])
+    account = _cdek_account_or_404(record["site"])
+    original = record.get("original") or {}
+    original_order_id = order_number(original.get("payload") or {})
+    requested_number = str(record.get("im_number") or "").strip()
+    if requested_number in {
+        "", order_id, order_identity(record["payload"]), original_order_id,
+    }:
+        requested_number = f"{_cdek_im_number_prefix(account)}{order_id}"
+    number = action.setdefault("number", requested_number)
+    token = await asyncio.to_thread(cdek_get_token, account)
+
+    if not action.get("uuid"):
+        original_number = original.get("im_number")
+        for candidate in dict.fromkeys((number, original_number, order_id, original_order_id)):
+            if not candidate:
+                continue
+            try:
+                order = await asyncio.to_thread(find_cdek_order, candidate, token)
+            except HTTPError as exc:
+                if exc.response is None or exc.response.status_code != 404:
+                    raise
+                continue
+            if order.get("uuid"):
+                action.update(uuid=order["uuid"], existing_number=str(order.get("number") or candidate))
+                if action["existing_number"] == number:
+                    action.update(confirmed=True, tracking_number=str(order.get("cdek_number") or ""))
+                await item.checkpoint()
+                break
+
+    if not action.get("uuid"):
+        if action.get("post_started"):
+            # A timeout or restart may have happened after CDEK received the POST.
+            return
+        data = build_cdek_order_payload(record, account, number=number)
+        action["post_started"] = True
+        await item.checkpoint()
+        action["uuid"] = await asyncio.to_thread(create_cdek_order, data, token)
+        await item.checkpoint()
+
+    if action.get("tracking_number"):
+        return
+    if action.get("existing_number", number) != number and not action.get("rename_requested"):
+        await asyncio.to_thread(update_cdek_order_number, action["uuid"], number, token)
+        action["rename_requested"] = True
+        await item.checkpoint()
+    document = await asyncio.to_thread(get_cdek_order, action["uuid"], token)
+    if error := cdek_creation_error(document):
+        raise CdekOrderRejected(error)
+    order = document.get("entity") or {}
+    if str(order.get("number") or action.get("existing_number", number)) != number:
+        return
+    tracking_number = str(order.get("cdek_number") or "")
+    created = any(
+        request.get("type") in {None, "CREATE"} and request.get("state") == "SUCCESSFUL"
+        for request in document.get("requests") or []
+    )
+    if tracking_number or created or (order.get("uuid") and action.get("existing_number")):
+        action.update(confirmed=True, tracking_number=tracking_number)
+        await item.checkpoint()
+
+
+async def _deliver_manual_cdek(item: Delivery, submission_id: str) -> dict[str, Any]:
+    site = item.submission["site"]
+    action = item.state.setdefault("manual_cdek", {})
+    error = action.get("error", "")
+    try:
+        if not error and not action.get("tracking_number"):
+            await _check_cdek_registration(item, action)
+    except CdekOrderRejected as exc:
+        error = str(exc)
+    except (sqlite3.Error, LeaseLost):
+        raise
+    except Exception as exc:
+        code = getattr(getattr(exc, "response", None), "status_code", None)
+        if not action.get("post_started") and not action.get("uuid"):
+            error = f"HTTP {code}" if code else type(exc).__name__
+        _log_webhook(logging.WARNING, site, item.id, "Ошибка регистрации или чтения заказа СДЭК",
+                     submission_id=submission_id, error=f"HTTP {code}" if code else type(exc).__name__)
+    if error and not action.get("error"):
+        action["error"] = error
+        await item.checkpoint()
+
+    confirmed = bool(action.get("confirmed"))
+    tracking_number = action.get("tracking_number", "")
+    retry = not error and not tracking_number and item.attempts < CDEK_TRACKING_MAX_ATTEMPTS
+    cdek_order = {
+        "status": "registered" if confirmed else "failed" if error else "pending" if retry else "unknown",
+    }
+    if error:
+        cdek_order["error"] = error
+    if confirmed:
+        cdek_order.update(uuid=action["uuid"], number=action["number"], tracking_number=tracking_number)
+    elif action.get("uuid") and not error:
+        cdek_order["uuid"] = action["uuid"]
+    number_to_save = action["number"] if confirmed and not action.get("im_saved") else None
+    await save_tilda_cdek_order(item.target, site, submission_id, item.id, cdek_order, im_number=number_to_save)
+    if number_to_save:
+        action["im_saved"] = True
+        await item.checkpoint()
+
+    if confirmed and "email_status" not in action:
+        try:
+            email_sent = not item.state.get("email") and await has_tilda_order_notification(
+                item.target, site, submission_id
+            )
+            if not email_sent:
+                email_sent = bool(await _send_order_notification_for_submission(
+                    item.target, site, submission_id, item.submission["payload"], delivery=item
+                ))
+            action["email_status"] = "sent" if email_sent else item.state.get("email", {}).get("status", "skipped")
+        except (*DATABASE_ERRORS, sqlite3.Error, LeaseLost):
+            raise
+        except Exception as exc:
+            action["email_status"] = "failed"
+            _log_webhook(logging.ERROR, site, item.id, "Ошибка отправки письма клиенту",
+                         submission_id=submission_id, error=type(exc).__name__)
+        await item.checkpoint()
+    if email_status := action.get("email_status"):
+        cdek_order["email_status"] = email_status
+        await save_tilda_cdek_order(item.target, site, submission_id, item.id, cdek_order)
+    result = {
+        "ok": True, "site": site, "submission_id": submission_id, "queued": False,
+        "storage": "database", "cdek_order": cdek_order,
+    }
+    if retry:
+        raise DeliveryDeferred(result, 5 if item.attempts == 1 else CDEK_TRACKING_RETRY_SECONDS)
+    return result
+
+
 def _build_custom_email(payload: TildaEmailSendRequest) -> tuple[str, str, str]:
     subject = (payload.custom_subject or "Сообщение по вашему заказу").strip()
     body = (payload.custom_body or "").strip()
@@ -1025,16 +1175,32 @@ async def _deliver_queued_submission(item: Delivery) -> dict[str, Any]:
     payload = item.submission["payload"]
     trace_id = item.id
     order_id = _order_id_from_payload(payload)
+    if submission_id := item.submission.get("edit_submission_id"):
+        try:
+            result = await update_tilda_submission(
+                database_target, site_name, submission_id, item.submission["original"],
+                item.submission, cdek_request_id=item.id,
+            )
+        except UniqueViolation:
+            result = "order_conflict"
+        if result != "updated":
+            return {"ok": False, "error": result}
+        return await _deliver_manual_cdek(item, submission_id)
     if "database_id" not in item.state:
         saved_id, created = await save_tilda_submission(database_target, item.submission)
         # A commit may have succeeded before a connection dropped or the process
         # stopped. An existing row with our original ID is still this delivery.
-        item.state.update(database_id=saved_id, owned=created or saved_id == item.id)
+        owned = created or saved_id == item.id
+        if not created and owned and item.submission.get("create_cdek"):
+            owned = await has_pending_tilda_cdek_request(database_target, site_name, saved_id, item.id)
+        item.state.update(database_id=saved_id, owned=owned)
         await item.checkpoint()
     submission_id = item.state["database_id"]
     if not item.state["owned"]:
         return {"ok": True, "site": site_name, "submission_id": submission_id,
                 "duplicate": True, "queued": False, "storage": "database"}
+    if item.submission.get("create_cdek"):
+        return await _deliver_manual_cdek(item, submission_id)
     if item.submission.get("restored"):
         return {"ok": True, "site": site_name, "submission_id": submission_id,
                 "restored": True, "queued": False, "storage": "database"}
@@ -1173,12 +1339,19 @@ async def _read_submission_document(request: Request, model):
     return model.model_validate(raw)
 
 
+def _validate_cdek_form_order(payload: dict[str, Any]) -> None:
+    try:
+        validate_cdek_delivery(payload)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc), headers=PRIVATE_FORM_HEADERS) from exc
+
+
 @router.post("/tilda/{name}/form/submissions")
 async def tilda_create_submission(name: str, request: Request):
     site = _site_name_or_404(name)
     _form_secret_or_403(site, request)
     try:
-        value = await _read_submission_document(request, TildaSubmissionCreate)
+        value = await _read_submission_document(request, TildaFormCreate)
         if not value.payload:
             raise ValueError()
     except (ValueError, TypeError, RecursionError):
@@ -1188,6 +1361,8 @@ async def tilda_create_submission(name: str, request: Request):
     key = webhook_key(value.payload)
     if value.webhook_key and value.webhook_key != key:
         return JSONResponse({"ok": False, "error": "record_webhook_key_mismatch"}, status_code=422)
+    if value.create_cdek:
+        _validate_cdek_form_order(value.payload)
     record = value.model_dump(exclude_none=True)
     record.update(id=value.id or f"{_now_utc().strftime('%Y-%m-%d_%H-%M-%S')}_{uuid.uuid4().hex[:8]}",
                   site=site, restored=True)
@@ -1209,6 +1384,8 @@ async def tilda_create_submission(name: str, request: Request):
         result = await outbox.process(item_id)
         if not created:
             result = {**result, "duplicate": True}
+        elif value.create_cdek and result.get("queued"):
+            result = {**result, "cdek_order": {"status": "pending"}}
         return _submission_response(result)
     except sqlite3.IntegrityError:
         return JSONResponse({"ok": False, "error": "record_id_conflict"}, status_code=409)
@@ -1230,18 +1407,35 @@ async def tilda_edit_submission(name: str, submission_id: str, request: Request)
                 raise ValueError()
     except (ValueError, TypeError, RecursionError):
         return JSONResponse({"ok": False, "error": "invalid_record"}, status_code=422, headers=PRIVATE_FORM_HEADERS)
+    target = _database_target_or_404(site)
+    original, record = edit.original.model_dump(), edit.record.model_dump()
+    if edit.create_cdek:
+        _validate_cdek_form_order(edit.record.payload)
+        outbox = _get_tilda_outbox()
+        try:
+            await outbox.initialize()
+            previous = await asyncio.to_thread(outbox._row, submission_id)
+            if previous and previous["site"] == site and previous["status"] != "done":
+                return JSONResponse({"ok": False, "error": "cdek_in_progress"}, status_code=409, headers=PRIVATE_FORM_HEADERS)
+            job_id, _ = await outbox.enqueue(target, {
+                **record, "id": f"cdek_{uuid.uuid4().hex}", "site": site,
+                "edit_submission_id": submission_id, "original": original,
+            })
+            result = await outbox.process(job_id)
+        except (OSError, sqlite3.Error):
+            return JSONResponse({"ok": False, "error": "local_storage_unavailable"}, status_code=503,
+                                headers={"Retry-After": "60", **PRIVATE_FORM_HEADERS})
+        status = 200 if result["ok"] else 404 if result["error"] == "not_found" else 409
+        return JSONResponse(result, status_code=status, headers=PRIVATE_FORM_HEADERS)
     try:
-        result = await update_tilda_submission(
-            _database_target_or_404(site), site, submission_id,
-            edit.original.model_dump(), edit.record.model_dump(),
-        )
+        result = await update_tilda_submission(target, site, submission_id, original, record)
     except UniqueViolation:
         return JSONResponse({"ok": False, "error": "order_conflict"}, status_code=409, headers=PRIVATE_FORM_HEADERS)
     except DATABASE_ERRORS:
         return JSONResponse({"ok": False, "error": "database_unavailable"}, status_code=503, headers=PRIVATE_FORM_HEADERS)
     if result == "not_found":
         return JSONResponse({"ok": False, "error": result}, status_code=404, headers=PRIVATE_FORM_HEADERS)
-    if result == "record_changed":
+    if result != "updated":
         return JSONResponse({"ok": False, "error": result}, status_code=409, headers=PRIVATE_FORM_HEADERS)
     return JSONResponse({"ok": True}, headers=PRIVATE_FORM_HEADERS)
 

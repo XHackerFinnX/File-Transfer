@@ -589,10 +589,10 @@
                     deliveryCity: delivery.deliveryCity,
                     deliveryRegion: delivery.deliveryRegion,
                     deliveryZip: delivery.deliveryZip,
-                    deliveryTrackNumber: delivery.deliveryTrackNumber,
-                    deliveryId: delivery.deliveryId,
+                    deliveryTrackNumber: submission.cdek_order?.tracking_number || delivery.deliveryTrackNumber,
+                    deliveryId: submission.cdek_order?.uuid || delivery.deliveryId,
                     deliveryComment: delivery.deliveryComment,
-                    isCdek: /сд[еэ]к|cdek/i.test(delivery.deliveryText),
+                    isCdek: submission.cdek_order?.status === "registered" || /сд[еэ]к|cdek/i.test(delivery.deliveryText),
                     orderSumTotal,
                     socialNetwork: socialNetwork.key,
                     socialNetworkLabel: socialNetwork.label,
@@ -1016,6 +1016,7 @@
         ["delivery", "Название", "text", "required"],
         ["delivery_price", "Стоимость доставки", "number", 'required min="0" step="0.01"'],
         ["delivery_fio", "ФИО получателя"], ["delivery_address", "Адрес доставки"],
+        ["delivery_pickup_id", "Код ПВЗ СДЭК"], ["delivery_city", "Город"], ["delivery_zip", "Индекс"],
         ["delivery_comment", "Комментарий к доставке", "textarea"],
         ["delivery_track_number", "Трек-номер (необязательно)"],
         ["delivery_id", "ID доставки (необязательно)"],
@@ -1046,11 +1047,68 @@
         };
     }
 
-    async function saveRecord(record, submission, manual = false) {
+    function cdekStatusText(order) {
+        switch (order?.status) {
+            case "pending": return "СДЭК обрабатывает заказ";
+            case "registered": {
+                const text = order.tracking_number
+                    ? `СДЭК · ${order.tracking_number}`
+                    : "Заказ в СДЭК зарегистрирован · трек-номер ожидается";
+                return ["failed", "unknown"].includes(order.email_status) ? `${text} · проверьте отправку письма` : text;
+            }
+            case "failed": return `Ошибка регистрации в СДЭК${order.error ? ` (${order.error})` : ""}`;
+            case "unknown": return "СДЭК не подтвердил регистрацию. Проверьте заказ в кабинете СДЭК.";
+            default: return "";
+        }
+    }
+
+    function canCreateCdek(submission) {
+        return !submission?.cdek_order || submission.cdek_order.status === "failed";
+    }
+
+    function cdekOption(submission) {
+        return canCreateCdek(submission)
+            ? `<label class="order-cdek-option" ${submission ? "hidden" : ""}>
+                <input type="checkbox" data-create-cdek> Создать заказ в СДЭК
+            </label>`
+            : "";
+    }
+
+    function cdekSubmitButton(submission) {
+        return submission && canCreateCdek(submission)
+            ? '<button class="ghost-button" type="submit" data-cdek-submit>Сохранить и создать в СДЭК</button>'
+            : "";
+    }
+
+    function syncCdekOption(modal, submission, imInput) {
+        const button = modal.querySelector("[data-cdek-submit]");
+        if (!button) return;
+        const checkbox = modal.querySelector("[data-create-cdek]");
+        const orderId = orderRows.find((row) => row.submissionId === submission.id)?.orderId;
+        const savedNumber = submission.im_number || orderId;
+        const storedNumber = submission.stored_im_number ?? submission.im_number;
+        const update = () => {
+            const changed = Boolean((savedNumber && savedNumber !== orderId) ||
+                imInput.value.trim() !== storedNumber);
+            button.hidden = changed;
+            checkbox.closest("label").hidden = !changed;
+            if (!changed) checkbox.checked = false;
+        };
+        imInput.addEventListener("input", update);
+        update();
+    }
+
+    function wantsCdekOrder(modal, submitter) {
+        return Boolean(submitter?.matches("[data-cdek-submit]:not([hidden])") ||
+            modal.querySelector("[data-create-cdek]:checked"));
+    }
+
+    async function saveRecord(record, submission, {manual = false, createCdek = false} = {}) {
         const params = new URLSearchParams();
         if (secret) params.set("secret", secret);
         const suffix = submission ? `/${encodeURIComponent(submission.id)}/edit` : "";
         const body = submission ? {original: editableRecord(submission), record} : record;
+        if (createCdek) body.create_cdek = true;
         const response = await fetch(`/tilda/${encodeURIComponent(siteName)}/form/submissions${suffix}?${params}`, {
             method: "POST",
             headers: {"Content-Type": "application/json", Accept: "application/json"},
@@ -1070,12 +1128,21 @@
             database_unavailable: "База заявок недоступна. Попробуйте позже.",
             record_changed: "Заявка уже изменилась. Обновите список и откройте её снова.",
             not_found: "Заявка не найдена.",
-        }[data.error] || data.detail || data.error || `HTTP ${response.status}`);
+            local_storage_unavailable: "Не удалось записать действие в локальную очередь.",
+            cdek_order_number_required: "Укажите номер заказа для СДЭК.",
+            cdek_contacts_required: "Для СДЭК нужны имя получателя, телефон и почта.",
+            cdek_destination_required: "Укажите код ПВЗ СДЭК либо адрес и город или индекс для курьера.",
+            cdek_products_required: "Проверьте товары, количество и цены для СДЭК.",
+            cdek_in_progress: "Обработка заявки уже идёт. Обновите список после её завершения.",
+            cdek_already_linked: "Для заявки уже есть заказ или запрос на регистрацию в СДЭК.",
+        }[data.error || data.detail] || data.detail || data.error || `HTTP ${response.status}`);
+        return data;
     }
 
     function bindRecordDialog(modal, trigger, submit) {
         document.body.append(modal);
         const button = modal.querySelector("[data-record-save]");
+        const submitButtons = [...modal.querySelectorAll('button[type="submit"]')];
         const message = modal.querySelector("[data-record-status]");
         const close = () => { modal.remove(); trigger?.focus(); };
         modal.addEventListener("keydown", (event) => {
@@ -1094,19 +1161,22 @@
         modal.querySelector("[data-record-form]").addEventListener("submit", async (event) => {
             event.preventDefault();
             if (button.disabled) return;
-            const label = button.textContent;
-            button.disabled = true;
-            button.textContent = "Сохраняем…";
+            const submitter = event.submitter || button;
+            const label = submitter.textContent;
+            for (const control of submitButtons) control.disabled = true;
+            submitter.textContent = "Сохраняем…";
             message.textContent = "";
             try {
-                await submit();
+                const data = await submit(submitter);
                 close();
                 await loadSubmissions();
+                const feedback = cdekStatusText(data?.cdek_order);
+                if (feedback) status.textContent += ` · ${feedback}`;
             } catch (error) {
                 message.textContent = error.message;
             } finally {
-                button.disabled = false;
-                button.textContent = label;
+                for (const control of submitButtons) control.disabled = false;
+                submitter.textContent = label;
             }
         });
         return close;
@@ -1142,6 +1212,7 @@
                 <fieldset class="order-record-group custom-email-fields" data-delivery-fields><legend>Доставка</legend>
                     ${renderOrderFields(deliveryFields, {delivery_price: 0, ...payment})}
                 </fieldset>
+                ${cdekOption(submission)}
                 <dl class="order-record-totals">
                     <dt>Стоимость товаров</dt><dd data-order-subtotal></dd>
                     <dt>Доставка</dt><dd data-order-delivery></dd>
@@ -1151,13 +1222,15 @@
                 <div class="email-modal-actions">
                     <button class="ghost-button" type="button" data-order-json>${submission ? "Редактировать JSON" : "Импорт из JSON"}</button>
                     <button class="ghost-button" type="button" data-record-close>Отмена</button>
-                    <button class="action-button" type="submit" data-record-save>${submission ? "Сохранить" : title}</button>
+                    <button class="action-button ${submission ? "" : "add-submission-button"}" type="submit" data-record-save>${submission ? "Сохранить" : title}</button>
+                    ${cdekSubmitButton(submission)}
                 </div>
             </form></div>`;
 
         const products = modal.querySelector("[data-order-products]");
         const delivery = modal.querySelector("[data-delivery-fields]");
         const hasDelivery = modal.querySelector("[data-has-delivery]");
+        const imInput = modal.querySelector('[name="im_number"]');
         const hadDelivery = Boolean(parseMoney(payment.delivery_price) ||
             deliveryFields.some(([key]) => key !== "delivery_price" && payment[key]));
         hasDelivery.checked = hadDelivery;
@@ -1232,7 +1305,9 @@
         }
 
         (payment.products || [{}]).forEach(addProduct);
-        const close = bindRecordDialog(modal, trigger, () => {
+        const close = bindRecordDialog(modal, trigger, (submitter) => {
+            const createCdek = wantsCdekOrder(modal, submitter);
+            if (createCdek && !hasDelivery.checked) throw new Error("Включите доставку и заполните данные для СДЭК.");
             const orderid = modal.querySelector('[name="orderid"]').value.trim();
             const lines = [...products.children].map(productData);
             const {subtotal, shipping, total, amountsChanged} = totals();
@@ -1256,11 +1331,17 @@
                 }
             }
             const record = submission ? editableRecord(submission) : {payload_type: "json"};
-            if (submission) record.im_number = modal.querySelector('[name="im_number"]').value.trim();
+            if (submission) record.im_number = imInput.value.trim();
             record.payload = {...payload, ...readOrderFields(modal, contactFields), payment: nextPayment};
-            return saveRecord(record, submission, true);
+            return saveRecord(record, submission, {manual: true, createCdek});
         });
-        modal.addEventListener("input", refreshTotals);
+        syncCdekOption(modal, submission, imInput);
+        modal.addEventListener("input", (event) => {
+            const checkbox = modal.querySelector("[data-create-cdek]");
+            if (event.target === checkbox && checkbox.checked) hasDelivery.checked = true;
+            if (event.target === hasDelivery && !hasDelivery.checked && checkbox) checkbox.checked = false;
+            refreshTotals();
+        });
         modal.addEventListener("click", (event) => {
             if (event.target.closest("[data-add-product]")) {
                 addProduct({}).querySelector("input").focus();
@@ -1309,9 +1390,11 @@
                         : kind === "select" ? `<select data-record-field="${key}"><option>json</option><option>form</option><option>multipart</option><option>raw</option></select>`
                         : `<input data-record-field="${key}" type="text" ${key === "site" ? "readonly" : ""} ${key === "created_at" ? "required" : ""}>`}</label>`).join("")}
                 </div>
+                ${cdekOption(submission)}
                 <p data-record-status role="status" aria-live="polite"></p>
                 <div class="email-modal-actions"><button class="ghost-button" type="button" data-record-close>Отмена</button>
-                    <button class="action-button" type="submit" data-record-save>${submission ? "Сохранить" : "Добавить запись"}</button></div>
+                    <button class="action-button ${submission ? "" : "add-submission-button"}" type="submit" data-record-save>${submission ? "Сохранить" : "Добавить запись"}</button>
+                    ${cdekSubmitButton(submission)}</div>
             </form></div>`;
         const field = (key) => modal.querySelector(`[data-record-field="${key}"]`);
         const message = modal.querySelector("[data-record-status]");
@@ -1337,7 +1420,7 @@
                 } catch (error) { message.textContent = `Не удалось заполнить поля: ${error.message}`; }
             }
         });
-        bindRecordDialog(modal, trigger, () => {
+        bindRecordDialog(modal, trigger, (submitter) => {
             const record = {};
             for (const [key, , kind] of fields) {
                 const value = field(key).value.trim();
@@ -1346,8 +1429,9 @@
                     if (asObject(record[key]) !== record[key]) throw new Error(`${key}: нужен JSON-объект.`);
                 } else if (value || (submission && key === "im_number")) record[key] = value;
             }
-            return saveRecord(record, submission);
+            return saveRecord(record, submission, {createCdek: wantsCdekOrder(modal, submitter)});
         });
+        syncCdekOption(modal, submission, field("im_number"));
         modal.querySelector(submission ? '[data-record-field="payload"]' : "[data-record-import]").focus();
     }
 
@@ -1500,6 +1584,7 @@
                     body: JSON.stringify({
                         current_im_number: currentImNumber,
                         new_im_number: newImNumber.trim(),
+                        order_uuid: button.dataset.orderUuid || undefined,
                         order_id: button.dataset.orderId || "",
                         submission_id: button.dataset.submissionId || "",
                     }),
@@ -1538,7 +1623,9 @@
         const queued = submission.storage_status === "queued";
         const orderId = first.orderId || "";
         const imNumber = first.imNumber || orderId;
-        const canChangeImNumber = !queued && imNumber && (submission.order_source !== "taplink" || first.isCdek);
+        const cdekStatus = cdekStatusText(submission.cdek_order);
+        const cdekUuid = submission.cdek_order?.status === "registered" ? submission.cdek_order.uuid : "";
+        const canChangeImNumber = !queued && imNumber && (cdekUuid || submission.order_source !== "taplink" || first.isCdek);
         const isCustomImNumber = Boolean(
             orderId && imNumber && imNumber !== orderId,
         );
@@ -1554,6 +1641,7 @@
                                 <span class="badge warning">${escapeHtml(fmtInt(items))} шт</span>
                                 ${first.socialNetworkLabel ? `<span class="badge social-badge" data-social-icon="${escapeHtml(first.socialNetworkIcon)}">${escapeHtml(first.socialNetworkLabel)}</span>` : ""}
                                 ${renderEmailBadges(submission)}
+                                ${cdekStatus ? `<span class="badge ${submission.cdek_order.status !== "registered" ? "warning" : ""}">${escapeHtml(cdekStatus)}</span>` : ""}
                                 ${queued ? '<span class="badge warning">Сохранён локально · ожидает БД</span>' : ""}
                                 ${queued && submission.external_backup?.status === "saved" ? '<span class="badge">Копия в Google Таблице</span>' : ""}
                                 ${queued && ["pending", "processing"].includes(submission.external_backup?.status) ? '<span class="badge warning">Копия в Google ожидается</span>' : ""}
@@ -1570,7 +1658,7 @@
                                 ? `<div class="submission-actions submission-body-actions">
                                 <button class="action-button" type="button" data-edit-submission data-submission-id="${escapeHtml(submission.id)}">Редактировать</button>
                                 ${email && !queued ? `<button class="action-button" type="button" data-email-modal data-submission-id="${escapeHtml(submission.id)}">Написать на почту</button>` : ""}
-                                ${canChangeImNumber ? `<button class="action-button" type="button" data-change-im-number data-current-im-number="${escapeHtml(imNumber)}" data-default-im-number="${escapeHtml(imNumber)}" data-order-id="${escapeHtml(first.externalOrderId)}" data-submission-id="${escapeHtml(submission.id)}">Изменить Номер ИМ</button>` : ""}
+                                ${canChangeImNumber ? `<button class="action-button" type="button" data-change-im-number data-current-im-number="${escapeHtml(imNumber)}" data-default-im-number="${escapeHtml(imNumber)}" data-order-uuid="${escapeHtml(cdekUuid)}" data-order-id="${escapeHtml(first.externalOrderId)}" data-submission-id="${escapeHtml(submission.id)}">Изменить Номер ИМ</button>` : ""}
                             </div>`
                                 : ""
                         }

@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from tests.test_tilda_webhooks import MemoryOrders, shop, taplink_order
+from services import tilda_cdek
 from services.tilda_outbox import TildaOutbox
 from services.tilda_sheets import SheetsBackupError
 from psycopg_pool import PoolTimeout
@@ -56,9 +57,15 @@ def create_app():
     shop.save_tilda_email_message = orders.email
     shop.update_tilda_submission_im_number = orders.update
     shop.update_tilda_submission = orders.edit
+    shop.save_tilda_cdek_order = orders.cdek
+    shop.has_tilda_order_notification = orders.notified
+    shop.has_pending_tilda_cdek_request = orders.has_cdek_request
     shop.send_customer_email = Mock()
     shop.cdek_get_token = Mock(return_value="test-token")
     shop.find_cdek_order = Mock(return_value={"uuid": "test-uuid"})
+    tilda_cdek.cdek_sender_location = Mock(return_value={"code": 44})
+    shop.create_cdek_order = Mock(return_value="new-test-uuid")
+    shop.get_cdek_order = Mock(return_value={"entity": {"uuid": "new-test-uuid", "cdek_number": 1234567890}})
     shop.update_cdek_order_number = Mock(return_value="request-uuid")
     shop._cdek_im_number_prefix = lambda account: "shop_"
     @asynccontextmanager
@@ -85,6 +92,8 @@ def create_app():
         shop.config.TILDA_SHEETS_SPREADSHEET_ID = ""
         shop.send_customer_email.reset_mock()
         shop.update_cdek_order_number.reset_mock()
+        shop.create_cdek_order.reset_mock()
+        shop.find_cdek_order.return_value = {"uuid": "test-uuid"}
         with outbox._connect() as conn:
             conn.execute("DELETE FROM webhook_outbox")
             conn.execute("DELETE FROM webhook_sheet_backups")
@@ -101,7 +110,13 @@ def create_app():
     @app.get("/__test__/effects")
     async def effects():
         return {"copies": google_copies, "smtp_calls": shop.send_customer_email.call_count,
-                "cdek_updates": shop.update_cdek_order_number.call_count}
+                "cdek_updates": shop.update_cdek_order_number.call_count,
+                "cdek_creates": shop.create_cdek_order.call_count}
+
+    @app.post("/__test__/cdek/missing")
+    async def cdek_missing():
+        shop.find_cdek_order.return_value = {}
+        return {"ok": True}
 
     @app.post("/__test__/database/down")
     async def database_down():

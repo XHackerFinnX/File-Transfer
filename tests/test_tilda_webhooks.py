@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from psycopg.errors import UniqueViolation
+from requests import Timeout
 
 # Import the application with test credentials, without opening database pools.
 TEST_ENV = {
@@ -223,6 +224,8 @@ class MemoryOrders:
             return self.keys[key], False
         self.keys[key] = record["id"]
         self.rows[record["id"]] = {**copy.deepcopy(record), "im_number": record.get("im_number", order_number(record["payload"])), "email_messages": []}
+        if record.get("create_cdek"):
+            self.rows[record["id"]]["cdek_order"] = {"status": "pending", "request_id": record["id"]}
         return record["id"], True
 
     async def read(self, target, site):
@@ -238,10 +241,17 @@ class MemoryOrders:
             messages.append(copy.deepcopy(message))
         return message
 
-    async def edit(self, target, site, submission_id, original, record):
+    async def edit(self, target, site, submission_id, original, record, *, cdek_request_id=None):
         row = self.rows.get(submission_id)
         if row is None or row["site"] != site:
             return "not_found"
+        cdek_order = row.get("cdek_order", {})
+        if cdek_request_id and cdek_order.get("request_id") == cdek_request_id:
+            return "updated"
+        if cdek_order.get("status") == "pending":
+            return "cdek_in_progress"
+        if cdek_request_id and cdek_order and cdek_order.get("status") != "failed":
+            return "cdek_already_linked"
         if any(row.get(key, {}) != original[key] for key in original if key not in {"id", "site", "webhook_key"}):
             return "record_changed"
         old_key = site, storage._webhook_key(row["payload"])
@@ -253,7 +263,28 @@ class MemoryOrders:
         row.update(copy.deepcopy({key: record[key] for key in (
             "payload", "payload_type", "created_at", "cookies", "client", "headers", "im_number",
         )}))
+        if cdek_request_id:
+            row["cdek_order"] = {"status": "pending", "request_id": cdek_request_id}
         return "updated"
+
+    async def cdek(self, target, site, submission_id, request_id, order, *, im_number=None):
+        row = self.rows[submission_id]
+        assert row["site"] == site and row["cdek_order"]["request_id"] == request_id
+        row["cdek_order"] = {**order, "request_id": request_id}
+        if im_number:
+            row["im_number"] = im_number
+        if order["status"] == "registered" and isinstance(payment := row["payload"].get("payment"), dict):
+            payment["delivery_id"] = order["uuid"]
+            if order["tracking_number"]:
+                payment["delivery_track_number"] = order["tracking_number"]
+
+    async def notified(self, target, site, submission_id):
+        return any(message["message_type"] == "order_notification" and message["status"] == "sent"
+                   for message in self.rows[submission_id]["email_messages"])
+
+    async def has_cdek_request(self, target, site, submission_id, request_id):
+        row = self.rows[submission_id]
+        return row["site"] == site and row.get("cdek_order") == {"status": "pending", "request_id": request_id}
 
     async def update(self, target, site, submission_id, external_id, im_number):
         for row in self.rows.values():
@@ -274,11 +305,20 @@ class WebhookTests(unittest.TestCase):
             "save_tilda_submission": self.orders.save, "read_tilda_submissions": self.orders.read,
             "read_tilda_submission_identity": self.orders.identity,
             "save_tilda_email_message": self.orders.email, "update_tilda_submission_im_number": self.orders.update,
+            "update_tilda_submission": self.orders.edit, "save_tilda_cdek_order": self.orders.cdek,
+            "has_tilda_order_notification": self.orders.notified,
+            "has_pending_tilda_cdek_request": self.orders.has_cdek_request,
         }.items():
             self.stack.enter_context(patch.object(shop, name, replacement))
         self.smtp = self.stack.enter_context(patch.object(shop, "send_customer_email"))
         self.token = self.stack.enter_context(patch.object(shop, "cdek_get_token", return_value="test-token"))
         self.find = self.stack.enter_context(patch.object(shop, "find_cdek_order", return_value={"uuid": "test-uuid"}))
+        self.create = self.stack.enter_context(patch.object(shop, "create_cdek_order", return_value="new-cdek-uuid"))
+        self.get_cdek = self.stack.enter_context(patch.object(shop, "get_cdek_order", return_value={
+            "entity": {"uuid": "new-cdek-uuid", "cdek_number": 1234567890},
+            "requests": [{"type": "CREATE", "state": "SUCCESSFUL"}],
+        }))
+        self.stack.enter_context(patch.object(tilda_cdek, "cdek_sender_location", return_value={"code": 44}))
         self.rename = self.stack.enter_context(patch.object(shop, "update_cdek_order_number", return_value="request-uuid"))
         self.stack.enter_context(patch.object(shop, "_cdek_im_number_prefix", return_value="shop_"))
         directory = self.stack.enter_context(tempfile.TemporaryDirectory())
@@ -292,6 +332,91 @@ class WebhookTests(unittest.TestCase):
         response = self.client.get(f"/tilda/{site}/form/submissions?secret=test-only")
         self.assertEqual(response.status_code, 200)
         return response.json()["submissions"]
+
+    def test_manual_cdek_creation_registers_order_saves_tracking_and_notifies_once(self):
+        self.find.return_value = {}
+        raw = tilda_order()
+        endpoint = "/tilda/apexf1/form/submissions?secret=test-only"
+        invalid = copy.deepcopy(raw)
+        invalid["payment"].pop("delivery_pickup_id")
+        self.assertEqual(self.client.post(endpoint, json={"payload": invalid, "create_cdek": True}).status_code, 422)
+        self.create.assert_not_called()
+        self.assertEqual(self.submissions("apexf1"), [])
+        response = self.client.post(endpoint, json={"payload": raw, "create_cdek": True})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["cdek_order"]["tracking_number"], "1234567890")
+        request, token = self.create.call_args.args
+        self.assertEqual(request["number"], "shop_1301626769")
+        self.assertEqual(request["delivery_point"], "TEST1")
+        self.assertEqual(token, "test-token")
+        saved, = self.submissions("apexf1")
+        self.assertEqual(saved["im_number"], request["number"])
+        self.assertEqual(saved["payload"]["payment"]["delivery_id"], "new-cdek-uuid")
+        self.assertEqual(saved["payload"]["payment"]["delivery_track_number"], "1234567890")
+        self.assertEqual(len(saved["email_messages"]), 1)
+        self.assertTrue(self.client.post(endpoint, json={"payload": raw, "create_cdek": True}).json()["duplicate"])
+        self.create.assert_called_once()
+        self.smtp.assert_called_once()
+
+    def test_edit_can_register_with_custom_number_without_duplicating_webhook_email(self):
+        raw = tilda_order()
+        initial = self.client.post("/tilda/apexf1/webhook", json=raw).json()
+        submission_id = initial["submission_id"]
+        row, = self.submissions("apexf1")
+        original = {key: row[key] for key in ("created_at", "payload_type", "payload", "cookies", "client", "headers", "im_number")}
+        record = {**original, "im_number": "custom-001"}
+        self.find.return_value = {}
+        endpoint = f"/tilda/apexf1/form/submissions/{submission_id}/edit?secret=test-only"
+        response = self.client.post(endpoint, json={"original": original, "record": record, "create_cdek": True})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.create.call_args.args[0]["number"], "custom-001")
+        saved, = self.submissions("apexf1")
+        self.assertEqual(saved["id"], submission_id)
+        self.assertEqual(saved["im_number"], "custom-001")
+        self.assertEqual(len(saved["email_messages"]), 1)
+        repeated = self.client.post(endpoint, json={"original": original, "record": record, "create_cdek": True})
+        self.assertEqual(repeated.status_code, 409)
+        self.assertEqual(repeated.json()["error"], "cdek_already_linked")
+        self.create.assert_called_once()
+        self.smtp.assert_called_once()
+
+    def test_cdek_recovers_timed_out_create_by_number_and_waits_for_tracking(self):
+        self.find.return_value = {}
+        self.create.side_effect = Timeout()
+        response = self.client.post("/tilda/apexf1/form/submissions?secret=test-only",
+                                    json={"payload": tilda_order(), "create_cdek": True})
+        self.assertEqual(response.json()["cdek_order"]["status"], "pending")
+        self.smtp.assert_not_called()
+        self.find.return_value = {"uuid": "recovered-uuid", "number": "shop_1301626769"}
+        self.get_cdek.return_value = {"entity": {"uuid": "recovered-uuid", "number": "shop_1301626769"}}
+
+        def replay():
+            with self.outbox._connect() as conn:
+                conn.execute("UPDATE webhook_outbox SET retry_at=0")
+            self.client.portal.call(self.outbox.run_once)
+
+        replay()
+        registered, = self.submissions("apexf1")
+        self.assertEqual(registered["cdek_order"]["status"], "registered")
+        self.assertEqual(registered["cdek_order"]["tracking_number"], "")
+        self.get_cdek.return_value["entity"]["cdek_number"] = 1234567890
+        replay()
+        tracked, = self.submissions("apexf1")
+        self.assertEqual(tracked["payload"]["payment"]["delivery_track_number"], "1234567890")
+        self.create.assert_called_once()
+        self.smtp.assert_called_once()
+
+    def test_expired_restore_receipt_does_not_authorize_shipping_an_existing_record(self):
+        endpoint = "/tilda/apexf1/form/submissions?secret=test-only"
+        record = {"id": "existing-restore", "payload": tilda_order()}
+        self.assertTrue(self.client.post(endpoint, json=record).json()["restored"])
+        with self.outbox._connect() as conn:
+            conn.execute("DELETE FROM webhook_outbox WHERE id='existing-restore'")
+        response = self.client.post(endpoint, json={**record, "create_cdek": True})
+        self.assertTrue(response.json()["duplicate"])
+        self.find.assert_not_called()
+        self.create.assert_not_called()
+        self.smtp.assert_not_called()
 
     def test_webhook_email_old_and_new_orders_and_retries(self):
         raw = taplink_order()
@@ -672,6 +797,28 @@ class DatabaseTests(unittest.TestCase):
         rows = {row["id"]: row for row in storage._read_tilda_submissions("test-db", "shelwear", None)}
         self.assertEqual(rows["one"]["payload"], record["payload"])
         self.assertEqual(rows["one"]["email_messages"][0]["id"], "mail")
+
+    def test_sql_cdek_request_owns_registration_and_tracking_update_preserves_later_im_number(self):
+        self.save("one", tilda_order())
+        original, = storage._read_tilda_submissions("test-db", "shelwear", None)
+        edit = storage.update_tilda_submission
+        args = ("test-db", "shelwear", "one", original, original)
+        self.assertEqual(asyncio.run(edit(*args, cdek_request_id="first")), "updated")
+        self.assertEqual(asyncio.run(edit(*args, cdek_request_id="first")), "updated")
+        self.assertEqual(asyncio.run(edit(*args, cdek_request_id="second")), "cdek_in_progress")
+        self.assertTrue(asyncio.run(storage.has_pending_tilda_cdek_request("test-db", "shelwear", "one", "first")))
+
+        registered = {"status": "registered", "uuid": "cdek-uuid", "number": "shop_1", "tracking_number": ""}
+        save = storage.save_tilda_cdek_order
+        asyncio.run(save("test-db", "shelwear", "one", "first", registered, im_number="shop_1"))
+        storage._update_tilda_submission_im_number("test-db", "shelwear", "one", "", "changed-after-registration")
+        asyncio.run(save("test-db", "shelwear", "one", "second", {**registered, "tracking_number": "wrong"}))
+        asyncio.run(save("test-db", "shelwear", "one", "first", {**registered, "tracking_number": "1234567890"}))
+        saved, = storage._read_tilda_submissions("test-db", "shelwear", None)
+        self.assertEqual(saved["im_number"], "changed-after-registration")
+        self.assertEqual(saved["payload"]["payment"]["delivery_id"], "cdek-uuid")
+        self.assertEqual(saved["payload"]["payment"]["delivery_track_number"], "1234567890")
+        self.assertEqual(saved["cdek_order"]["request_id"], "first")
 
     def test_local_queue_replays_into_real_postgresql_with_email_history(self):
         import asyncio

@@ -32,6 +32,14 @@ class LeaseLost(RuntimeError):
     pass
 
 
+class DeliveryDeferred(Exception):
+    """Keep the checkpoint and resume after an external service is ready."""
+
+    def __init__(self, result: dict[str, Any], delay: float):
+        self.result = result
+        self.delay = delay
+
+
 @dataclass
 class Delivery:
     id: str
@@ -124,15 +132,19 @@ class TildaOutbox:
                 self._initialized = True
 
     def _enqueue(self, target, submission):
+        key = (
+            f"cdek:{submission['id']}"
+            if submission.get("edit_submission_id") else webhook_key(submission["payload"])
+        )
         with self._connect() as conn:
             inserted = conn.execute("""
                 INSERT INTO webhook_outbox(id, target, site, webhook_key, submission)
                 VALUES (?, ?, ?, ?, ?) ON CONFLICT(target, site, webhook_key) DO NOTHING
-            """, (submission["id"], target, submission["site"], webhook_key(submission["payload"]),
+            """, (submission["id"], target, submission["site"], key,
                   json.dumps(submission, ensure_ascii=False))).rowcount
             row = conn.execute("""
                 SELECT id FROM webhook_outbox WHERE target=? AND site=? AND webhook_key=?
-            """, (target, submission["site"], webhook_key(submission["payload"]))).fetchone()
+            """, (target, submission["site"], key)).fetchone()
             return str(row["id"]), bool(inserted)
 
     async def enqueue(self, target, submission):
@@ -179,15 +191,28 @@ class TildaOutbox:
             if not updated:
                 raise LeaseLost("Local delivery lease changed")
 
-    def _retry(self, item, error):
+    def _retry(self, item, error, delay=None, result=None):
         with self._connect() as conn:
             conn.execute("""
                 UPDATE webhook_outbox SET status='pending', token='', lease_until=0,
-                    retry_at=?, last_error=? WHERE id=? AND token=?
-            """, (time.time() + self.retry_seconds, error, item.id, item.token))
+                    retry_at=?, last_error=?, result=COALESCE(?, result) WHERE id=? AND token=?
+            """, (time.time() + (self.retry_seconds if delay is None else delay), error,
+                  json.dumps(result, ensure_ascii=False) if result is not None else None, item.id, item.token))
+
+    @staticmethod
+    def _is_cdek_edit(row):
+        return row["webhook_key"].startswith("cdek:")
 
     @staticmethod
     def _queued(row):
+        if result := json.loads(row["result"]):
+            return result
+        if TildaOutbox._is_cdek_edit(row):
+            return {
+                "ok": True, "site": row["site"], "queued": True,
+                "submission_id": json.loads(row["submission"])["edit_submission_id"],
+                "cdek_order": {"status": "pending"},
+            }
         return {"ok": True, "site": row["site"], "submission_id": row["id"],
                 "queued": True, "storage": "local"}
 
@@ -245,7 +270,7 @@ class TildaOutbox:
             if row["status"] == "done":
                 return json.loads(row["result"])
             result = self._queued(row)
-            if self.backup.enabled:
+            if self.backup.enabled and not self._is_cdek_edit(row) and row["result"] == "{}":
                 result["external_backup"] = await asyncio.to_thread(self.backup.status, item_id)
             return result
         heartbeat = asyncio.create_task(self._heartbeat(item))
@@ -255,6 +280,10 @@ class TildaOutbox:
             await asyncio.to_thread(self._finish, item, result)
             self._log(logging.INFO, "Локальная запись обработана и подтверждена в БД", item, item.target)
             return result
+        except DeliveryDeferred as exc:
+            await asyncio.to_thread(self._retry, item, "", exc.delay, exc.result)
+            self._wake.set()
+            return exc.result
         except asyncio.CancelledError:
             await asyncio.to_thread(self._retry, item, "shutdown")
             raise
@@ -276,7 +305,7 @@ class TildaOutbox:
 
     async def _fallback(self, row):
         result = self._queued(row)
-        if self.backup.enabled:
+        if self.backup.enabled and not self._is_cdek_edit(row) and row["result"] == "{}":
             result["external_backup"] = await self.backup.ensure(row["id"], row.get("last_error") or "database_unavailable")
         return result
 
@@ -293,6 +322,8 @@ class TildaOutbox:
         rows = await asyncio.to_thread(self._pending_rows, target, site)
         result = []
         for row in rows:
+            if self._is_cdek_edit(row) or row["result"] != "{}":
+                continue
             submission, state = json.loads(row["submission"]), json.loads(row["state"])
             submission.update(storage_status="queued", queue_attempts=row["attempts"],
                               queue_error=row["last_error"], im_number=state.get("im_number", submission.get("im_number", "")))
@@ -312,7 +343,7 @@ class TildaOutbox:
             except Exception as exc:
                 self.database_unavailable(target)
                 for row in rows:
-                    if row["target"] == target:
+                    if row["target"] == target and not self._is_cdek_edit(row) and row["result"] == "{}":
                         await asyncio.to_thread(self.backup.schedule, row["id"], type(exc).__name__)
                 self.backup._wake.set()
                 self._log(logging.WARNING, "БД недоступна, приложение продолжает принимать заказы локально",

@@ -27,13 +27,14 @@ from email.utils import formataddr
 from typing import Any
 
 from config import config
-from services.tilda_payload import normalize_order_payload, payment_payload
+from services.tilda_payload import decimal_value, first_value, normalize_order_payload, order_number, payment_payload
 
 import requests
 
 CDEK_BASE_URL = "https://api.cdek.ru/v2"
 
 CDEK_TARIFF_CODE = 136
+CDEK_COURIER_TARIFF_CODE = 137
 DEFAULT_ITEM_WEIGHT_GRAMS = 700
 CDEK_ORDER_NUMBER_PREFIX = ""
 
@@ -135,15 +136,10 @@ def build_item_name(product: dict[str, Any]) -> str:
     parts = [str(product.get("name") or product.get("title") or "Товар")]
     parts.extend(
         str(option.get("variant") or option.get("value") or "")
-        for option in product.get("options", [])
-        if option.get("variant") or option.get("value")
+        for option in product.get("options") or []
+        if isinstance(option, dict) and (option.get("variant") or option.get("value"))
     )
     return ", ".join(part for part in parts if part)
-
-
-def _payment(webhook_data: dict[str, Any]) -> dict[str, Any]:
-    payload = normalize_order_payload(webhook_data.get("payload", webhook_data))
-    return payment_payload(payload)
 
 
 def cdek_order_number(order_id: str | int, prefix: str | None = None) -> str:
@@ -158,44 +154,86 @@ def cdek_order_number(order_id: str | int, prefix: str | None = None) -> str:
     return f"{clean_prefix}{clean_order_id}" if clean_order_id else ""
 
 
+class CdekOrderRejected(ValueError):
+    """CDEK definitively rejected a registration request."""
+
+
+def _recipient_details(payload: dict[str, Any], payment: dict[str, Any]) -> tuple[str, str, str]:
+    name = str(payment.get("delivery_fio") or first_value(payload, ["Name", "name", "Имя", "ФИО", "fio"])).strip()
+    phone = normalize_phone(str(first_value(payload, ["Phone", "phone", "Телефон"])))
+    email = str(first_value(payload, ["Email", "email", "Почта"])).strip()
+    return name, phone, email
+
+
+def validate_cdek_delivery(raw_payload: dict[str, Any]) -> None:
+    """Check the order data needed before accepting an explicit registration request."""
+    payload = normalize_order_payload(raw_payload)
+    payment = payment_payload(payload)
+    if not order_number(raw_payload):
+        raise ValueError("cdek_order_number_required")
+    name, phone, email = _recipient_details(payload, payment)
+    if not name or not re.fullmatch(r"\+?\d{10,15}", phone) or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        raise ValueError("cdek_contacts_required")
+    pickup = str(payment.get("delivery_pickup_id") or "").strip()
+    description = str(payment.get("delivery") or "")
+    if not pickup and (
+        re.search(r"пвз|point", description, re.IGNORECASE)
+        or not payment.get("delivery_address")
+        or not (payment.get("delivery_city") or payment.get("delivery_zip"))
+    ):
+        raise ValueError("cdek_destination_required")
+    products = payment.get("products")
+    if not isinstance(products, list) or not products:
+        raise ValueError("cdek_products_required")
+    for product in products:
+        if not isinstance(product, dict):
+            raise ValueError("cdek_products_required")
+        quantity = decimal_value(first_value(product, ["quantity", "count", "qty"]) or 1)
+        price = decimal_value(first_value(product, ["price", "item_price", "Цена", "Стоимость"]))
+        weight = decimal_value(product.get("weight") or DEFAULT_ITEM_WEIGHT_GRAMS)
+        if (
+            quantity is None or quantity < 1 or quantity != quantity.to_integral_value()
+            or price is None or price < 0
+            or weight is None or weight < 1
+        ):
+            raise ValueError("cdek_products_required")
+
+
 def build_cdek_order_payload(
-    webhook_data: dict[str, Any], account_name: str
+    webhook_data: dict[str, Any], account_name: str, *, number: str | None = None,
 ) -> dict[str, Any]:
     """Map a stored or raw Tilda/Taplink webhook into POST /v2/orders payload."""
     payload = normalize_order_payload(webhook_data.get("payload", webhook_data))
-    payment = _payment(webhook_data)
+    payment = payment_payload(payload)
     products = (
         payment.get("products") if isinstance(payment.get("products"), list) else []
     )
     items = [
         {
             "name": build_item_name(product),
-            "ware_key": product.get("sku") or product.get("externalid"),
+            "ware_key": str(product.get("sku") or product.get("externalid") or f"item-{position}"),
             "payment": {"value": 0},
-            "cost": float(product.get("price") or 0),
-            "amount": int(product.get("quantity") or product.get("amount") or 1),
-            "weight": int(product.get("weight") or DEFAULT_ITEM_WEIGHT_GRAMS),
+            "cost": float(decimal_value(first_value(product, ["price", "item_price", "Цена", "Стоимость"])) or 0),
+            "amount": int(decimal_value(first_value(product, ["quantity", "count", "qty"])) or 1),
+            "weight": int(decimal_value(product.get("weight")) or DEFAULT_ITEM_WEIGHT_GRAMS),
         }
-        for product in products
+        for position, product in enumerate(products, start=1)
     ]
-
-    return {
+    name, phone, email = _recipient_details(payload, payment)
+    pickup = str(payment.get("delivery_pickup_id") or "").strip()
+    order = {
         "type": 1,
-        "number": cdek_order_number(
+        "number": number or cdek_order_number(
             payment.get("orderid") or payment.get("order_id") or ""
         ),
-        "tariff_code": CDEK_TARIFF_CODE,
-        "delivery_point": payment.get("delivery_pickup_id"),
+        "tariff_code": CDEK_TARIFF_CODE if pickup else CDEK_COURIER_TARIFF_CODE,
         "from_location": cdek_sender_location(account_name),
         "recipient": {
-            "name": webhook_data.get("customer_name")
-            or payment.get("delivery_fio")
-            or payload.get("Name")
-            or "",
+            "name": name or webhook_data.get("customer_name") or "",
             "phones": [
-                {"number": normalize_phone(str(payload.get("Phone") or webhook_data.get("contact") or ""))}
+                {"number": phone or normalize_phone(str(webhook_data.get("contact") or ""))}
             ],
-            "email": payload.get("Email") or payload.get("email"),
+            "email": email,
         },
         "packages": [
             {
@@ -207,6 +245,31 @@ def build_cdek_order_payload(
         ],
         "print": "BARCODE",
     }
+    if pickup:
+        order["delivery_point"] = pickup
+    else:
+        order["to_location"] = {
+            key: str(payment[field]).strip()
+            for key, field in (
+                ("address", "delivery_address"), ("city", "delivery_city"),
+                ("region", "delivery_region"), ("postal_code", "delivery_zip"),
+            )
+            if payment.get(field)
+        }
+    if payment.get("delivery_comment"):
+        order["comment"] = str(payment["delivery_comment"])
+    return order
+
+
+def cdek_creation_error(document: dict[str, Any]) -> str | None:
+    for request in document.get("requests") or []:
+        if request.get("type") not in {None, "CREATE"}:
+            continue
+        errors = request.get("errors") or []
+        if request.get("state") in {"INVALID", "FAILED"} or errors:
+            code = str(errors[0].get("code") or "") if errors else ""
+            return code if re.fullmatch(r"[a-zA-Z0-9._-]{1,100}", code) else "cdek_order_rejected"
+    return None
 
 
 def create_cdek_order(payload: dict[str, Any], token: str) -> str:
@@ -217,8 +280,31 @@ def create_cdek_order(payload: dict[str, Any], token: str) -> str:
         headers={"Authorization": f"Bearer {token}"},
         timeout=30,
     )
+    if response.status_code in {400, 401, 403, 422}:
+        try:
+            error = cdek_creation_error(response.json())
+        except ValueError:
+            error = None
+        raise CdekOrderRejected(error or f"HTTP {response.status_code}")
     response.raise_for_status()
-    return response.json()["entity"]["uuid"]
+    document = response.json()
+    if error := cdek_creation_error(document):
+        raise CdekOrderRejected(error)
+    order_uuid = document.get("entity", {}).get("uuid")
+    if not order_uuid:
+        raise RuntimeError("CDEK did not confirm the registration UUID")
+    return order_uuid
+
+
+def get_cdek_order(order_uuid: str, token: str) -> dict[str, Any]:
+    """Read the order and asynchronous request statuses returned by CDEK."""
+    response = requests.get(
+        f"{CDEK_BASE_URL}/orders/{order_uuid}",
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=20,
+    )
+    response.raise_for_status()
+    return response.json()
 
 
 
@@ -257,7 +343,14 @@ def find_cdek_order(
         timeout=20,
     )
     response.raise_for_status()
-    return response.json()["entity"]
+    document = response.json()
+    if entity := document.get("entity"):
+        return entity
+    errors = [error.get("code", "") for request in document.get("requests") or []
+              for error in request.get("errors") or []]
+    if errors and not all(code.startswith("v2_order_not_found") for code in errors):
+        raise RuntimeError("CDEK order lookup failed")
+    return {}
 
 
 def _as_print_order(identifier: str | int) -> dict[str, Any]:

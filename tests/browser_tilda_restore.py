@@ -73,6 +73,72 @@ async def check_manual_order(page, origin):
     assert "delivery" not in payment and "delivery_track_number" not in payment
 
 
+async def check_cdek_registration(page, origin):
+    api = origin + "/tilda/shelwear/form/submissions?secret=test-only"
+    await page.request.post(origin + "/__test__/cdek/missing")
+    add = page.get_by_role("button", name="Добавить запись", exact=True)
+    assert await add.evaluate("(button) => getComputedStyle(button).backgroundColor") == "rgb(147, 197, 253)"
+    await add.click()
+    dialog = page.get_by_role("dialog")
+    assert await page.evaluate("""() => {
+        const filters = document.querySelector(".filters-card").getBoundingClientRect();
+        const y = Math.max(0, Math.min(innerHeight - 1, filters.top + 10));
+        return !!document.elementFromPoint(innerWidth / 2, y).closest(".email-modal-backdrop");
+    }""")
+    await dialog.get_by_label("Номер заказа", exact=True).fill("browser-cdek")
+    await dialog.get_by_label("Название товара").fill("Товар СДЭК")
+    await dialog.get_by_label("Цена", exact=True).fill("125")
+    await dialog.get_by_label("Имя", exact=True).fill("Покупатель СДЭК")
+    await dialog.get_by_label("Телефон").fill("+79001112233")
+    await dialog.get_by_label("Почта").fill("buyer@example.test")
+    checkbox = dialog.get_by_role("checkbox", name="Создать заказ в СДЭК")
+    assert not await checkbox.is_checked()
+    await checkbox.check()
+    assert await dialog.get_by_label("Есть доставка").is_checked()
+    await dialog.get_by_label("Название", exact=True).fill("Доставка в ПВЗ СДЭК")
+    await dialog.get_by_label("Код ПВЗ СДЭК").fill("NSK9")
+    await dialog.get_by_role("button", name="Добавить запись", exact=True).click()
+    await dialog.wait_for(state="detached")
+    card = page.locator(".submission-card").filter(has_text="Покупатель СДЭК")
+    assert "1234567890" in await card.locator("summary").first.inner_text()
+    assert "shop_browser-cdek" in await card.locator("summary").first.inner_text()
+    await card.locator("summary.submission-header").click()
+    await card.get_by_role("button", name="Редактировать", exact=True).click()
+    assert await checkbox.count() == 0
+    await page.keyboard.press("Escape")
+
+    for changed in (False, True):
+        order_id = f"edit-cdek-{int(changed)}"
+        name = f"Заказ на редактирование {int(changed)}"
+        order = {
+            "payload": {
+                "Name": name, "Phone": "+79001112233", "Email": "buyer@example.test",
+                "payment": {"orderid": order_id, "delivery": "ПВЗ", "delivery_pickup_id": "NSK9",
+                            "products": [{"name": "Футболка", "quantity": 1, "price": "27"}]},
+            },
+        }
+        if changed:
+            order["im_number"] = "custom-edit"
+        assert (await page.request.post(api, data=order)).ok
+        await page.reload()
+        card = page.locator(".submission-card").filter(has_text=name)
+        await card.locator("summary.submission-header").click()
+        await card.get_by_role("button", name="Редактировать", exact=True).click()
+        create = dialog.get_by_role("button", name="Сохранить и создать в СДЭК")
+        if changed:
+            assert not await create.is_visible()
+            await checkbox.check()
+            await dialog.get_by_role("button", name="Сохранить", exact=True).click()
+        else:
+            assert not await checkbox.is_visible()
+            await create.click()
+        await dialog.wait_for(state="detached")
+        assert "1234567890" in await card.locator("summary").first.inner_text()
+        assert ("custom-edit" if changed else "shop_" + order_id) in await card.locator("summary").first.inner_text()
+    effects = await (await page.request.get(origin + "/__test__/effects")).json()
+    assert effects["cdek_creates"] == effects["smtp_calls"] == 3
+
+
 async def check(origin, chromium):
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(executable_path=chromium, headless=True, args=["--no-sandbox"])
@@ -119,10 +185,11 @@ async def check(origin, chromium):
                 await page.keyboard.press("Escape")
                 await page.locator("[data-record-form]").wait_for(state="detached")
                 await check_manual_order(page, origin)
+                await check_cdek_registration(page, origin)
                 assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 assert not errors, errors
                 await context.close()
-            print("Browser restore, manual order creation and editing passed on desktop and mobile")
+            print("Browser restore, modal layering, manual orders and CDEK registration passed on desktop and mobile")
         finally:
             await browser.close()
 

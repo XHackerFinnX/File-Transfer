@@ -29,6 +29,9 @@ def _create_tilda_submissions_schema(database_name: str) -> None:
         ALTER TABLE {table}
             ADD COLUMN IF NOT EXISTS webhook_key TEXT NOT NULL DEFAULT '';
 
+        ALTER TABLE {table}
+            ADD COLUMN IF NOT EXISTS cdek_order JSONB NOT NULL DEFAULT '{{}}'::jsonb;
+
         WITH existing_orders AS (
             SELECT DISTINCT ON (site, order_id) id, order_id
             FROM (
